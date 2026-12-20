@@ -157,6 +157,11 @@ class Coordinator:
         intern: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bool, List[str], Dict[str, float]]:
         reasons: List[str] = []
+        # No metric reads beyond the largest active decision window.
+        limit = max(3, self.pf_window, self.axes["last"].max_window,
+                    self.axes["pause"].max_window, self.prev_window, self.main_eval, self.real_eval)
+        if isinstance(closed_rows, (list, tuple)):
+            closed_rows = closed_rows[-limit:]
         pnls = []
         for row in closed_rows:
             if isinstance(row, dict):
