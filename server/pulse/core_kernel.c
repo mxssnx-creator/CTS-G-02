@@ -106,7 +106,7 @@ void ck_lastn(int m, const long long *sg, const double *sx, const int *tie, cons
 
 /* Result counter for scripts/tradesim.py: every row is added to each (rule, filter) pair whose bit it
  * carries. out has shape [cells][nr][nf][6]: trades, gain, loss, wins, weighted gain, weighted loss. */
-void ck_agg(int n, const int *cell, const unsigned long long *rbits, const unsigned char *fbits,
+void ck_agg(int n, const int *cell, const unsigned long long *rbits, const unsigned short *fbits,
             const double *net, const double *w, int nr, int nf, double *out)
 {
     for (int i = 0; i < n; i++) {

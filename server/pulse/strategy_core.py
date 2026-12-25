@@ -71,9 +71,9 @@ def kernel() -> ctypes.CDLL:
         lib.ck_lastn.restype = None
         lib.ck_lastn.argtypes = [ctypes.c_int, i64, d, i32, d, d, ctypes.c_int, i64, d, ctypes.c_int, i32, d]
         u64 = np.ctypeslib.ndpointer(np.uint64, flags="C_CONTIGUOUS")
-        u8 = np.ctypeslib.ndpointer(np.uint8, flags="C_CONTIGUOUS")
+        u16 = np.ctypeslib.ndpointer(np.uint16, flags="C_CONTIGUOUS")
         lib.ck_agg.restype = None
-        lib.ck_agg.argtypes = [ctypes.c_int, i32, u64, u8, d, d, ctypes.c_int, ctypes.c_int,
+        lib.ck_agg.argtypes = [ctypes.c_int, i32, u64, u16, d, d, ctypes.c_int, ctypes.c_int,
                                np.ctypeslib.ndpointer(np.float64, flags="C_CONTIGUOUS,WRITEABLE")]
         lib.ck_ema.restype = None
         lib.ck_ema.argtypes = [d, ctypes.c_int, ctypes.c_double, d]
