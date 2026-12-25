@@ -342,7 +342,7 @@ def signal_events(cache: Dict[int, Tuple[Series, np.ndarray]], bars: np.ndarray,
 class Exit:
     step: int          # NET target in position costs: TP = cost + step x cost (step >= 1)
     sl_ratio: float    # stop = max(sl_min, TP x ratio)
-    trail: float       # 0 = off; else arm at trail x TP and give back half of the arm
+    trail: float       # 0 = off; else arm at cost + trail x net target, give back half of the part above cost
     hold: int = 0      # max minutes (0 = derived from the target)
 
     @property
@@ -352,8 +352,9 @@ class Exit:
     def fracs(self, cost: float, sl_min: float) -> Tuple[float, float, float, float, int]:
         tp = cost + self.step * cost
         sl = max(sl_min, tp * self.sl_ratio)
-        arm = tp * self.trail if self.trail > 0 else 0.0
-        give = arm * 0.5
+        # measured from the cost: an armed trail always exits net positive (gaps aside)
+        arm = cost + self.step * cost * self.trail if self.trail > 0 else 0.0
+        give = (arm - cost) * 0.5 if self.trail > 0 else 0.0
         hold = self.hold or int(min(2880, max(120, 60 * self.step * self.step)))
         return tp, sl, arm, give, hold
 
@@ -580,9 +581,14 @@ def progress_gate(tb: Dict[str, np.ndarray], prog: Progress, rows: Optional[np.n
         first = np.searchsorted(key, gq + np.maximum(qt - prog.max_age_h * 3600.0, 0.0), side="left")
         for n in windows:
             a = np.maximum(end - n, first)
+            # results that settled in the same minute as the oldest one all count, so the
+            # window never depends on the order symbols happen to be loaded in
+            if len(key):
+                a = np.where(a < end, np.maximum(np.searchsorted(key, key[np.minimum(a, len(key) - 1)], side="left"), first), a)
             gp, gl = cg[end] - cg[a], cl[end] - cl[a]
             with np.errstate(divide="ignore", invalid="ignore"):
-                pf = np.where(gl > 1e-12, gp / np.maximum(gl, 1e-12), np.where(gp > 0, 99.0, 0.0))
+                pf = np.where(gl > 1e-12, gp / np.maximum(gl, 1e-12), np.where(gp > 1e-12, 99.0, 0.0))
+            pf = np.round(pf, 9)          # a PF sitting on the threshold must not flip on float noise
             ok &= (end - first >= n) & (pf >= prog.min_pf)
             score = np.minimum(score, pf)
     return ok, score

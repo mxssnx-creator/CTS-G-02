@@ -71,6 +71,7 @@ class CoreConfig:
         self.history_min = int(max(max(windows) / 24.0 + 1, _num(ov, "coreHistoryDays", 10, 3, 21)) * DAY_MIN)
         self.requalify_s = _num(ov, "coreRequalifyMin", 60, 10, 720) * 60.0
         self.max_open = int(_num(ov, "coreMaxOpen", 20, 1, 200))
+        self.fast_max_open = int(_num(ov, "coreFastMaxOpen", 20, 1, 200))
         self.max_signal_age = _num(ov, "coreMaxSignalAgeS", 90, 10, 600)
         self.block = core.BlockCfg(
             enabled=bool(ov.get("coreBlockEnabled", False)),
