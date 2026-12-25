@@ -161,6 +161,23 @@ def main() -> None:
                      [[name] + [c for v in bv.values() for c in cell(v[u])[:3]] for u, name in enumerate(units)]
                      + [["All"] + [c for v in bv.values() for c in cell(v.sum(axis=0))[:3]]]))
 
+    if d.get("bySymbol"):
+        sy = np.array(d["bySymbol"])                              # [symbol, all | Main passed, half, 4]
+        names = d["symbolNames"]
+        order = sorted(range(len(names)), key=lambda i: -pf(sy[i, 1].sum(axis=0)))
+        both = [i for i in order if pf(sy[i, 1, 0]) >= 1.0 and pf(sy[i, 1, 1]) >= 1.0]
+        first = [i for i in order if pf(sy[i, 1, 0]) >= 1.0]
+        held = [i for i in first if pf(sy[i, 1, 1]) >= 1.0]
+        out.append(f"<h2>Symbols</h2><p>{len(both)} of {len(names)} symbols had PF at least 1 in both halves of the "
+                   f"traded span behind stage Main (last 10/50). Of {len(first)} symbols that were positive in the first "
+                   f"half, {len(held)} stayed positive in the second: that share is what picking symbols from results "
+                   "is worth.</p>")
+        head = ["Symbol", "All trades", "All PF", "Main trades", "Main PF", "Main win", "Main net %", "PF 1st half", "PF 2nd half"]
+        rows = [[names[i], *cell(sy[i, 0].sum(axis=0))[:2], *cell(sy[i, 1].sum(axis=0)), f"{pf(sy[i, 1, 0]):.2f}",
+                 f"{pf(sy[i, 1, 1]):.2f}"] for i in order]
+        out.append(table(head, [r for r, i in zip(rows, order) if i in both][:40]))
+        out.append("<details><summary>Show all symbols</summary>" + table(head, rows) + "</details>")
+
     st = np.array(d["byStage"])                                   # [unit, rule, filter, 4]
     low = [u for u, n in enumerate(units) if n.startswith("TP ") and int(n.split()[1]) <= 6]
     sides = {side: [u for u in low if units[u].endswith(side)] for side in ("long", "short")}

@@ -285,6 +285,7 @@ def job(args: tuple):
     per_signal: dict = {}
     mine = np.zeros(e_shape, np.float32)
     r_settled, r_traded = np.zeros((6, nbin, 6)), np.zeros((6, nh, 6))
+    by_sym = np.zeros((len(_data), 2, 2, 4))      # [symbol, all | Main passed, half, (n, gain, loss, wins)]
     for rng, sig in groups:
         mine[:] = 0
         for tf in TFS[rng]:
@@ -310,13 +311,19 @@ def job(args: tuple):
                 sim = (tin >= p["sim_start"]) & (tin < p["end"])
                 h = ((np.where(sim, tin, p["sim_start"]) - p["sim_start"]) // 3600).astype(np.int64)
                 count(mine, np.where(sim, uh * nh + h, -1), rbits, fbits, mark, mult)
+                passed = (rbits >> np.uint64(MAIN_STAGE)) & np.uint64(1) == 1
+                for gate, keep in enumerate((sim, sim & passed)):
+                    key = (sym.astype(np.int64) * 2 + (h >= nh // 2))[keep]
+                    v = mark[keep]
+                    for col, x in enumerate((np.ones(len(v)), np.maximum(v, 0), np.maximum(-v, 0), v > 0)):
+                        by_sym[:, gate, :, col] += np.bincount(key, weights=x, minlength=len(_data) * 2).reshape(-1, 2)
         traded += mine
         name = f"{sig if rng == 'engine' else sig.rsplit(':', 1)[0]} ({rng})"
         # [all trades | only what passed the Main stage (last 10 and 50)][side][n, gain, loss, wins]
         total = mine.sum(axis=2, dtype=np.float64)
         per_signal[name] = [[total[side::2, :, rule, 0, :4].sum(axis=(0, 1)).tolist() for side in (0, 1)]
                             for rule in (0, MAIN_STAGE)]
-    return settled, traded, per_signal, len(groups), r_settled, r_traded
+    return settled, traded, per_signal, len(groups), r_settled, r_traded, by_sym
 
 
 def pf_arr(gp: np.ndarray, gl: np.ndarray) -> np.ndarray:
@@ -441,11 +448,13 @@ def main() -> None:
     s_shape, e_shape = shapes(p)
     settled, traded, per_signal = np.zeros(s_shape, np.float32), np.zeros(e_shape, np.float32), {}
     r_settled, r_traded = np.zeros((6, s_shape[2], 6)), np.zeros((6, e_shape[2], 6))
+    by_sym = np.zeros((len(syms), 2, 2, 4))
     started = time.time()
     core.kernel()
     done = 0
     with Pool(a.jobs, _init, (a.data, syms, first, p["end"], a.engine_events)) as pool:
-        for sv, ev, sig, n, rs, rt in pool.imap_unordered(job, chunks):
+        for sv, ev, sig, n, rs, rt, bs in pool.imap_unordered(job, chunks):
+            by_sym += bs
             settled += sv
             traded += ev
             r_settled += rs
@@ -515,7 +524,7 @@ def main() -> None:
                    "slMinPct": a.sl_min, "modes": list(specs), "units": UNITS, "rangeOfUnit": RANGE_OF_UNIT,
                    "rules": RULES, "filters": FILTERS, "holds": HOLDS, "combos": combos, "choice": chosen.tolist(),
                    "byBlock": np.array(by_block).tolist(), "byHour": np.array(by_hour).tolist(), "signals": signals_out,
-                   "research": res_modes, "variant": list(variant), "byVariant": by_variant, "byStage": by_stage.tolist(),
+                   "research": res_modes, "variant": list(variant), "byVariant": by_variant, "byStage": by_stage.tolist(), "symbolNames": list(syms), "bySymbol": by_sym.tolist(),
                    "variants": variants, "runtimeS": round(time.time() - started)}, f)
     print(f"done in {time.time() - started:.0f}s, variant {variant}")
     for name, h in list(zip(specs, by_hour)) + [(k, np.array(v).sum(axis=0)) for k, v in res_modes.items()]:
