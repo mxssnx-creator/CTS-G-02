@@ -42,7 +42,7 @@ export type CostPfMetric = {
   pass: boolean;
 };
 
-export const POSITION_COST_PCT_DEFAULT = 0.15;
+export const POSITION_COST_PCT_DEFAULT = 0.1;
 export const COST_RATIO_SCALE = 0.1;
 
 function finite(v: unknown): number {

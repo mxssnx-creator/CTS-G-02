@@ -1,0 +1,4 @@
+# engine dependencies (Debian/Ubuntu: python3-numpy python3-httpx python3-websocket gcc)
+numpy
+httpx
+websocket-client

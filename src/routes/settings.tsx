@@ -24,11 +24,13 @@ import { useConnection } from "@/components/connection-provider";
 import { SymbolPicker } from "@/components/symbol-picker";
 import { CoveragePanel } from "@/components/coverage-overview";
 import { MAX_SYMBOLS } from "@/lib/config-model";
+import { CoreSettings, CoreStatsPanel } from "@/components/core-lanes";
 
 export const Route = createFileRoute("/settings")({ component: SettingsPage });
 
 const SECTIONS = [
   "overview",
+  "lanes",
   "connection",
   "profit",
   "risk",
@@ -252,7 +254,7 @@ function SettingsPage() {
                   max={1}
                   step={0.01}
                   unit="%"
-                  hint="Default 0.15%. Deducted once from the gross move before R."
+                  hint="Default 0.1%. Deducted once from the gross move before R."
                   onChange={(v) => patch("positionCostPct", v)}
                 />
                 <Slider
@@ -609,6 +611,13 @@ function SettingsPage() {
                 the lane with the best last-{overlay.exitPfWindow} PositionCost PF fires. Last {overlay.exitDeactN} average
                 Result-R below 0 deactivates that lane.
               </p>
+            </Card>
+          )}
+
+          {section === "lanes" && (
+            <Card title="Indication lanes" hint="Lane core: one implementation for simulation and live. Save writes these to the engine.">
+              <CoreStatsPanel core={stats?.core} />
+              <CoreSettings overlay={overlay} patch={patch} />
             </Card>
           )}
 

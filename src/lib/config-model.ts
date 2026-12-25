@@ -1,3 +1,4 @@
+import { CORE_DEFAULTS, type CoreOverlay } from "./core-model";
 export const PULSE_SYMBOLS = [
   "SOL-USDT",
   "XRP-USDT",
@@ -95,7 +96,7 @@ export function trailGiveFromArm(arm: number, factor = 1 / 3, gmin = 0.1, gmax =
   return Math.round(Math.min(gmax, Math.max(gmin, g)) * 100) / 100;
 }
 
-export type PulseOverlay = {
+export type PulseOverlay = CoreOverlay & {
   targetNotional: number;
   volumeFactor: number;
   leverage: number;
@@ -238,6 +239,7 @@ export type PulseOverlay = {
 };
 
 export const DEFAULT_OVERLAY: PulseOverlay = {
+  ...CORE_DEFAULTS,
   targetNotional: 2.15,
   volumeFactor: 1,
   leverage: 150,
@@ -287,7 +289,7 @@ export const DEFAULT_OVERLAY: PulseOverlay = {
   axisPauseEnabled: true,
   axisPauseMaxWindow: 8,
   minPf: 1.2,
-  positionCostPct: 0.15,
+  positionCostPct: 0.1,
   pfWindow: 15,
   slMinPct: 0.2,
   slMaxPct: 1.2,
@@ -603,7 +605,7 @@ export function overlayFromCts(cts: CtsSettings, live?: Partial<PulseOverlay>): 
     axisPauseEnabled: bool(cts.axisPauseEnabled ?? nestedAxis(coord, "pause", "enabled"), true),
     axisPauseMaxWindow: num(cts.axisPauseMaxWindow ?? nestedAxis(coord, "pause", "maxWindow"), 8),
     minPf: num((cts.strategies as { main?: { real?: { min_profit_factor?: number } } } | undefined)?.main?.real?.min_profit_factor ?? cts.realProfitFactor, 1.2),
-    positionCostPct: num(cts.exchangePositionCost ?? cts.positionCost, 0.15),
+    positionCostPct: num(cts.exchangePositionCost ?? cts.positionCost, 0.1),
     pfWindow: num(cts.pfWindow, 15),
     slMinPct: num(cts.slMinPct, 0.2),
     slMaxPct: num(cts.slMaxPct, 1.2),

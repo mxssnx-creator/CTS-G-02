@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List, Sequence
 
-POSITION_COST_PCT_DEFAULT = 0.15
+POSITION_COST_PCT_DEFAULT = 0.1
 RATIO_BASE = 1.0
 RATIO_SCALE = 0.10
 RATIO_MIN = 1.02

@@ -453,7 +453,7 @@ def self_test() -> List[Tuple[str, bool, str]]:
     zb.on_close({"pnl": 5.0, "pnl_pct": 0.004, "hold_s": 20, "sl_ratio": 0.6, "trail_key": "0.3:0.1"})
     stored = [r for rows in zb.sl_rows.values() for r in rows]
     zb.on_close({"pnl": 5.0, "hold_s": 20})
-    out.append(("var-net-unit", len(stored) == 1 and abs(stored[0]["pnl"] - 0.0025) < 1e-12 and zb.skipped == 1, f"stored={stored} skipped={zb.skipped}"))
+    out.append(("var-net-unit", len(stored) == 1 and abs(stored[0]["pnl"] - net_pnl_pct(0.004)) < 1e-12 and zb.skipped == 1, f"stored={stored} skipped={zb.skipped}"))
     return out
 
 

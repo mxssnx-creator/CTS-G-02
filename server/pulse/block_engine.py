@@ -182,8 +182,12 @@ class BlockBook:
         if lane and lane.base_qty > 0:
             lane.active = True
             return lane
-        lane = BlockLane(symbol=symbol, side=side, base_qty=qty, base_entry=entry, active=True)
-        self.lanes[k] = lane
+        fresh = BlockLane(symbol=symbol, side=side, base_qty=qty, base_entry=entry, active=True)
+        if lane:
+            # a new parent keeps the lane's own settled record and pauses
+            fresh.pf_ring, fresh.parent_pf_ring = lane.pf_ring, lane.parent_pf_ring
+            fresh.pause_remaining, fresh.pause_until = lane.pause_remaining, lane.pause_until
+        lane = self.lanes[k] = fresh
         self.save()
         return lane
 

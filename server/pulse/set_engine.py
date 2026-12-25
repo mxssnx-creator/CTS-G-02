@@ -50,7 +50,8 @@ PF_N_DEFAULT = 15
 LOOKBACK_DEFAULT = 1920          # 32 h of 1m bars (systemwide default; was 960 = 16 h)
 GATE_WINDOW_DEFAULT = 50        # gate PF over each Set's last N closed orders
 GATE_MIN_DEFAULT = 30           # fewer orders than this: not judged, not eligible
-GATE_MIN_PF_DEFAULT = 1.10      # base gate: net PF must stay above this
+GATE_MIN_PF_DEFAULT = 1.20      # base gate: net PF must stay above this
+LIVE_DEACT_TTL_DEFAULT = 14400  # a live loss streak switches a Set off for at most this long
 WARMUP_DEFAULT = 30
 BAR_S = 60.0
 FEE_PCT = 0.001  # round-trip, matches live close_pos
@@ -641,6 +642,7 @@ class SetBook:
         self.gate_window = GATE_WINDOW_DEFAULT
         self.gate_min = GATE_MIN_DEFAULT
         self.max_dd_s = 420.0
+        self.live_ttl_s = LIVE_DEACT_TTL_DEFAULT
         self.auto_deact = True
         self.use_historic_gate = True
         self.min_samples = 12
@@ -695,6 +697,7 @@ class SetBook:
         self.min_pf = float(ov.get("setMinPf") if ov.get("setMinPf") is not None else GATE_MIN_PF_DEFAULT)
         self.max_dd_s = max(30.0, float(ov.get("setMaxDdTimeS") or 1800))
         self.auto_deact = bool(ov.get("setAutoDeact", True))
+        self.live_ttl_s = max(900.0, float(ov.get("setLiveDeactTtlS") or LIVE_DEACT_TTL_DEFAULT))
         self.use_historic_gate = bool(ov.get("setUseHistoricGate", True))
         self.min_samples = max(5, min(40, int(ov.get("setMinSamples") or 12)))
         self.reactivate = bool(ov.get("setReactivate", True))
@@ -719,7 +722,7 @@ class SetBook:
         self.opt_sl = opt / 100.0 if opt > 0.02 else opt
         self.min_step_cfg = clamp_step(ov.get("setMinStep") or ov.get("minStepRange") or STEP_MIN)
         self.step_max = clamp_step(ov.get("setStepMax") or STEP_MAX, self.min_step_cfg, STEP_MAX)
-        self.step_adapt = bool(ov.get("setStepAdapt", True))
+        self.step_adapt = bool(ov.get("setStepAdapt", False))
         self.min_step = self.min_step_cfg
         self.steps = list(range(self.min_step, self.step_max + 1))
         packs = []
@@ -1148,7 +1151,11 @@ class SetBook:
             self.progress.set_id = st.id
 
     def _score_one(self, st: SetState, now: Optional[float] = None) -> None:
-        tape = st.tape()
+        # one clock-ordered tape: replay rows plus the live fills that are still recent
+        clock = float(now) if now is not None else (finite(st.live[-1].get("t")) if st.live else 0.0)
+        cut = clock - self.live_ttl_s
+        recent = [r for r in st.live if finite(r.get("t")) >= cut]
+        tape = sorted(list(st.hist) + recent, key=lambda r: finite(r.get("t")))
         st.n = len(st.hist)
         pnls = [finite(r.get("pnl")) for r in tape]
         st.wins = sum(1 for x in pnls if x > 0)
@@ -1182,12 +1189,14 @@ class SetBook:
         else:
             st.last25_avg_r = 0.0
             st.last25_avg_pnl = 0.0
-        live25 = st.live[-self.deact_n :]
+        # only recent fills can switch a Set off: a switched-off Set gets no new fills, so
+        # judging it on an unexpiring tape would block it for good
+        live25 = recent[-self.deact_n :]
         live_avg = 0.0
         if live25:
             live_avg = sum(finite(r.get("pnl")) for r in live25) / len(live25)
-        live_n = len(st.live)
-        live_tail = st.live[-max(8, min(self.deact_n, 15)) :]
+        live_n = len(recent)
+        live_tail = recent[-max(8, min(self.deact_n, 15)) :]
         live_tail_avg = 0.0
         if live_tail:
             live_tail_avg = sum(finite(r.get("pnl")) for r in live_tail) / len(live_tail)
@@ -1354,7 +1363,8 @@ class SetBook:
         if not passing:
             return None
         def live_ok(s: SetState) -> bool:
-            tail = s.live[-8:]
+            cut = time.time() - self.live_ttl_s
+            tail = [r for r in s.live[-8:] if finite(r.get("t")) >= cut]
             if len(tail) < 8:
                 return True
             return sum(finite(r.get("pnl")) for r in tail) / len(tail) >= 0.0
@@ -1573,6 +1583,10 @@ def self_test() -> List[Tuple[str, bool, str]]:
     st.live = [{"t": 2000 + i, "pnl": -0.02, "pnl_pct": -0.004, "symbol": "T", "side": "LONG", "hold_s": 40, "reason": "sl"} for i in range(25)]
     book._score_one(st)
     out.append(("set-deact-live-25", (not st.active) and "live last" in st.deact_reason and "loss" in st.deact_reason, f"{st.active} {st.deact_reason} {st.last25_avg_pnl}"))
+    # the loss streak ages out: the Set is judged again instead of staying off for good
+    st.hist = [{"t": 90000 + i, "pnl": 0.004, "pnl_pct": 0.0055, "symbol": "T", "side": "LONG", "hold_s": 60, "reason": "tp"} for i in range(25)]
+    book._score_one(st, now=2000 + book.live_ttl_s + 3600)
+    out.append(("set-live-deact-expires", st.active, f"{st.active} {st.deact_reason}"))
     st.live = [{"t": 3000 + i, "pnl": 0.02, "pnl_pct": 0.003, "symbol": "T", "side": "LONG", "hold_s": 40, "reason": "peak"} for i in range(25)]
     book._score_one(st)
     out.append(("set-live-win-on", st.active, f"{st.active} {st.deact_reason}"))
@@ -1778,10 +1792,10 @@ def self_test() -> List[Tuple[str, bool, str]]:
     wst.live = []
     w._score_one(wst)
     l15 = rows20[-15:]
-    rs15 = [((r["pnl_pct"] * 100.0) - 0.15) / 0.15 for r in l15]
+    rs15 = [((r["pnl_pct"] * 100.0) - w.cost_pct) / w.cost_pct for r in l15]
     want_ratio = round(1.0 + (sum(rs15) / len(rs15)) * 0.10, 4)
     l25 = rows20[-25:]
-    rs25 = [((r["pnl_pct"] * 100.0) - 0.15) / 0.15 for r in l25]
+    rs25 = [((r["pnl_pct"] * 100.0) - w.cost_pct) / w.cost_pct for r in l25]
     want25r = sum(rs25) / len(rs25)
     want25p = sum(r["pnl"] for r in l25) / len(l25)
     out.append(("set-lastn-window", wst.last15_n == 15 and abs(wst.last15_ratio - want_ratio) < 1e-6, f"n={wst.last15_n} ratio={wst.last15_ratio} want={want_ratio}"))
@@ -1792,7 +1806,7 @@ def self_test() -> List[Tuple[str, bool, str]]:
         {
             "histEnabled": True, "setPfWindow": 15, "setDeactN": 25, "setMinPf": 1.20,
             "setMinSamples": 8, "setAutoDeact": True, "setMinStep": 3, "setStepMax": 3,
-            "stratIndications": False, "stratGeneral": True, "setSlRatios": [0.5, 1.0],
+            "stratIndications": False, "stratGeneral": True, "setSlRatios": [0.5, 1.0], "positionCostPct": 0.15,
             "trailVariants": ["0.3:0.1"],
         }
     )
@@ -1863,7 +1877,7 @@ def self_test() -> List[Tuple[str, bool, str]]:
                 rows.append({"t": 1_700_000_000 + k * 60, "pnl": -0.0015 / target, "pnl_pct": -0.0015 / target + 0.0015, "hold_s": 60, "reason": "sl", "symbol": "T", "side": "LONG"})
         return rows
     gb = SetBook()
-    gb.load({"setMinPf": 1.10, "setGateWindow": 50, "setGateMinTrades": 30, "setSlRatios": [0.5], "setMinStep": 3, "setStepMax": 3, "stratGeneral": True, "stratIndications": False})
+    gb.load({"positionCostPct": 0.15, "setMinPf": 1.10, "setGateWindow": 50, "setGateMinTrades": 30, "setSlRatios": [0.5], "setMinStep": 3, "setStepMax": 3, "stratGeneral": True, "stratIndications": False})
     sg = next(iter(gb.by_idx))
     sg.active = True
     def _gate(rows: List[Dict[str, Any]]) -> Tuple[bool, float, int]:
@@ -1913,7 +1927,7 @@ def self_test() -> List[Tuple[str, bool, str]]:
     # R6: one cost default, shared by indication settings and position cost
     from indication_engine import DEFAULT_SETTINGS as IND_DEFAULTS
     from position_cost import POSITION_COST_PCT_DEFAULT as PCD
-    out.append(("cost-one-default", IND_DEFAULTS["positionCostPct"] == PCD == 0.15, f"ind={IND_DEFAULTS['positionCostPct']} pos={PCD}"))
+    out.append(("cost-one-default", IND_DEFAULTS["positionCostPct"] == PCD == 0.1, f"ind={IND_DEFAULTS['positionCostPct']} pos={PCD}"))
     # perf: scan() is the lane loop used by the replay and the simulator; step() is its reference.
     import random as _random
     _rnd = _random.Random(11)
