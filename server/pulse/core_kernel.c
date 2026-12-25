@@ -5,6 +5,7 @@
  * One position per (lane, symbol): events that fire while it is open are skipped.
  */
 #include <math.h>
+#include <stddef.h>
 
 #define OPEN_END (-1)
 
@@ -100,5 +101,30 @@ void ck_lastn(int m, const long long *sg, const double *sx, const int *tie, cons
             if (pf < worst) worst = pf;
         }
         out[q] = worst;
+    }
+}
+
+/* Result counter for scripts/tradesim.py: every row is added to each (rule, filter) pair whose bit it
+ * carries. out has shape [cells][nr][nf][6]: trades, gain, loss, wins, weighted gain, weighted loss. */
+void ck_agg(int n, const int *cell, const unsigned long long *rbits, const unsigned char *fbits,
+            const double *net, const double *w, int nr, int nf, double *out)
+{
+    for (int i = 0; i < n; i++) {
+        if (cell[i] < 0)
+            continue;
+        double v = net[i], g = v > 0 ? v : 0.0, l = v < 0 ? -v : 0.0;
+        double *base = out + (size_t)cell[i] * nr * nf * 6;
+        for (unsigned long long rb = rbits[i]; rb; rb &= rb - 1) {
+            int r = __builtin_ctzll(rb);
+            for (unsigned fb = fbits[i]; fb; fb &= fb - 1) {
+                double *o = base + (size_t)(r * nf + __builtin_ctz(fb)) * 6;
+                o[0] += 1.0;
+                o[1] += g;
+                o[2] += l;
+                o[3] += v > 0;
+                o[4] += g * w[i];
+                o[5] += l * w[i];
+            }
+        }
     }
 }

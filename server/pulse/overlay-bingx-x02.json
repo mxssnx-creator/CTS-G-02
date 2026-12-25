@@ -165,16 +165,7 @@
     15,
     60
   ],
-  "coreSteps": [
-    1,
-    2,
-    3,
-    4,
-    6,
-    9,
-    14,
-    20
-  ],
+  "coreSteps": [4, 6, 9, 14, 20],
   "coreSlRatios": [
     1,
     2,
@@ -217,7 +208,7 @@
   "coreBlockAutoN": 30,
   "coreBlockAutoMin": 15,
   "coreBlockAutoPf": 1.1,
-  "coreFastEnabled": true,
+  "coreFastEnabled": false,
   "coreFastSteps": [
     1,
     2,

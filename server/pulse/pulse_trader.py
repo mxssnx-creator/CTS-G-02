@@ -594,6 +594,9 @@ class Closed:
     client_id: str = ""
     ours: bool = True
     conn: str = ""
+    core_lane: str = ""          # which lane, indication and exit a core position came from
+    core_ind: str = ""
+    core_exit: str = ""
 
 
 class Pulse(CorePositions):
@@ -2929,6 +2932,7 @@ class Pulse(CorePositions):
             time.time(), pos.symbol, pos.side, pos.qty, pos.entry, exit_px, pnl, pnl_pct, reason, hold,
             sl_ratio=pos.sl_ratio, trail_key=pos.trail_key, sl_pct=pos.sl_pct, tp_pct=pos.tp_pct,
             set_id=pos.set_id, pack=pos.pack, trail_set_id=getattr(pos, "trail_set_id", ""), client_id=pos.client_id, ours=True, conn=CONN_SHORT,
+            core_lane=pos.core_lane, core_ind=pos.core_ind, core_exit=pos.core_exit,
         )
         if pos.client_id:
             self.seen_fill_cids.add(pos.client_id)

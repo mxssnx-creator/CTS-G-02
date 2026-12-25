@@ -70,6 +70,11 @@ def kernel() -> ctypes.CDLL:
         i64 = np.ctypeslib.ndpointer(np.int64, flags="C_CONTIGUOUS")
         lib.ck_lastn.restype = None
         lib.ck_lastn.argtypes = [ctypes.c_int, i64, d, i32, d, d, ctypes.c_int, i64, d, ctypes.c_int, i32, d]
+        u64 = np.ctypeslib.ndpointer(np.uint64, flags="C_CONTIGUOUS")
+        u8 = np.ctypeslib.ndpointer(np.uint8, flags="C_CONTIGUOUS")
+        lib.ck_agg.restype = None
+        lib.ck_agg.argtypes = [ctypes.c_int, i32, u64, u8, d, d, ctypes.c_int, ctypes.c_int,
+                               np.ctypeslib.ndpointer(np.float64, flags="C_CONTIGUOUS,WRITEABLE")]
         lib.ck_ema.restype = None
         lib.ck_ema.argtypes = [d, ctypes.c_int, ctypes.c_double, d]
         _lib = lib
@@ -449,12 +454,20 @@ class Exit:
     sl_ratio: float    # stop = max(sl_min, TP x ratio)
     trail: float       # 0 = off; else arm at cost + trail x net target, give back half of the part above cost
     hold: int = 0      # max minutes (0 = derived from the target)
+    arm_steps: int = 0   # trailing-only exit: arm at cost + arm_steps x cost, no fixed target ...
+    give_steps: int = 0  # ... and give back give_steps x cost from the best price (<= arm_steps)
 
     @property
     def key(self) -> str:
+        if self.arm_steps:
+            return f"T{self.arm_steps}-{self.give_steps}r{self.sl_ratio:g}"
         return f"k{self.step}r{self.sl_ratio:g}t{self.trail:g}"
 
     def fracs(self, cost: float, sl_min: float) -> Tuple[float, float, float, float, int]:
+        if self.arm_steps:
+            arm = cost + self.arm_steps * cost
+            hold = self.hold or int(min(2880, max(120, 60 * self.arm_steps * self.arm_steps)))
+            return 5.0, max(sl_min, arm * self.sl_ratio), arm, self.give_steps * cost, hold
         tp = cost + self.step * cost
         sl = max(sl_min, tp * self.sl_ratio)
         # measured from the cost: an armed trail always exits net positive (gaps aside)
