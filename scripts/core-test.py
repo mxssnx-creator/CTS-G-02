@@ -303,5 +303,42 @@ desk.book_gone(unknown)                                   # no fill to be found:
 check("core-gone-position-is-booked", not desk.open and [c.reason for c in desk.closed][-2:] == ["tp", "exchange-closed"]
       and abs(desk.closed[-1].pnl - 100.0 * -0.001) < 1e-9 and not desk.api.markets, f"{[(c.reason, c.pnl) for c in desk.closed]}")
 
+# ── stage gates against a naive recount ───────────────────────────────────────
+_rs = np.random.default_rng(11)
+_n = 1500
+_tin = _rs.permutation(_n * 3)[:_n].astype(float)
+_tout = _tin + _rs.permutation(_n) + _rs.permutation(_n) / (2 * _n) + 0.25   # distinct settle times
+assert len(set(_tout)) == _n
+_tout[_rs.random(_n) < 0.05] = np.inf                     # still open
+_net = np.where(np.isfinite(_tout), _rs.normal(0, 0.01, _n), np.nan)
+_grp = _rs.integers(0, 5, _n)
+
+
+def _naive(source, windows):
+    out = np.full(_n, -1.0)
+    for i in range(_n):
+        past = np.flatnonzero((_grp == _grp[i]) & source & (_tout <= _tin[i]))
+        past = past[np.argsort(_tout[past])]
+        vals = []
+        for w in windows:
+            if len(past) < w:
+                break
+            v = _net[past[-w:]]
+            loss = -v[v < 0].sum()
+            vals.append(v[v > 0].sum() / loss if loss else 99.0)
+        if len(vals) == len(windows):
+            out[i] = min(vals)
+    return out
+
+
+_gate = core.LastN(_tin, _tout, _net, _grp)
+_all = np.ones(_n, bool)
+_main = _gate.pf(None, (10, 25))
+_admit = _main >= 1.12
+for _name, _got, _want in (("main", _main, _naive(_all, (10, 25))),
+                           ("real", _gate.pf(_admit, (10,)), _naive(_admit, (10,)))):
+    check(f"stage-gate-{_name}", bool((np.abs(np.minimum(_got, 99) - np.minimum(_want, 99)) < 1e-6).all()),
+          f"differing={int((np.abs(np.minimum(_got, 99) - np.minimum(_want, 99)) >= 1e-6).sum())}")
+
 print(f"core-test {'FAIL ' + str(FAILS) if FAILS else 'all passed'}")
 raise SystemExit(1 if FAILS else 0)
