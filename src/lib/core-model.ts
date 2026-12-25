@@ -46,7 +46,7 @@ export const CORE_DEFAULTS: CoreOverlay = {
   coreTfs: [1, 5, 15, 60],
   coreSignals: [],
   coreTrendVariants: true,
-  coreSteps: [1, 2, 3, 4, 6, 9, 14, 20],
+  coreSteps: [6, 9, 14, 20],
   coreSlRatios: [1, 2, 3],
   coreTrails: [0, 0.5],
   coreSlMinPct: 0.5,

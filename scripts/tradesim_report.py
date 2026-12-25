@@ -79,6 +79,8 @@ def main() -> None:
            "Positions still open at the end are valued at the last price. Thousands of sets share the same price moves, "
            "so these trades are far from independent: a few days of this is a small sample.</p>"]
 
+    if len(sys.argv) > 3:
+        out.append(f"<p><b>{html.escape(sys.argv[3])}</b></p>")
     out.append("<h2>Overall</h2>")
     rows = []
     for m, name in enumerate(modes):
@@ -91,7 +93,7 @@ def main() -> None:
     out.append(table(["Mode", "Trades", "PF", "Win", "Net %", "Hours positive", "4h blocks positive"], rows))
 
     out.append("<p><b>Gate</b> modes: no selection at all, every config variant of every set, only behind that one "
-               "last-N rule. The rules were picked by scripts/lastn_study.py on days before the traded ones.</p>")
+               "last-N rule. The rules were picked by scripts/lastn_study.py on the days 15 to 5 before the last bar.</p>")
     out.append("<h2>Every 4 hours</h2><p>Bars show PF; blue at or above 1, red below. Scale is capped at 2.</p>")
     for m in (2, 3, *range(5, len(modes)), 0):
         blk = bb[m].sum(axis=0)
@@ -187,7 +189,7 @@ def main() -> None:
 
     out.append("<h2>Recalculation: how far back, how often, how many samples, which score</h2><p>Each row is the "
                "performing-only mode with a different selection. Picking the best row now is hindsight over these days; "
-               "the main tables use the one named at the top, which was fixed on earlier days.</p>")
+               "the main tables use the one named at the top, which was fixed on the days 10 to 5 before the last bar.</p>")
     rows = [[f"{v['lookbackH']} h", f"{v['recalcH']} h", v["minTrades"], v["score"], v["lanes"], f"{v['trades']:,}", f"{v['pf']:.2f}",
              f"{v['pfBlock']:.2f}", f"{v['hoursUp']} / {v['hours']}"]
             for v in sorted(d["variants"], key=lambda v: -v["pf"])]
