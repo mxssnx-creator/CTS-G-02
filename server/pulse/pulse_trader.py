@@ -2628,7 +2628,11 @@ class Pulse:
             if vol > 1.0:
                 qty = self.round_qty(c, qty * vol) or qty
         notional = qty * px
-        if notional > self.max_book_notional() * 1.02:
+        cap = self.max_book_notional()
+        if sig and self.core.cfg.block.enabled:
+            # a Block-raised size is intended: allow up to its own multiple (and the lot minimum)
+            cap = max(cap, max(self.sized_notional(), self.min_order_qty(c, px) * px) * self.core.cfg.block.max_mult)
+        if notional > cap * 1.02:
             return
         self.ensure_max_leverage(sym)
         lev = self.leverage_for(c)
