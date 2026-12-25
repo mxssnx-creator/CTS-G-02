@@ -254,7 +254,7 @@ function SettingsPage() {
                   max={1}
                   step={0.01}
                   unit="%"
-                  hint="Default 0.15%. Deducted once from the gross move before R."
+                  hint="Default 0.1%. Deducted once from the gross move before R."
                   onChange={(v) => patch("positionCostPct", v)}
                 />
                 <Slider

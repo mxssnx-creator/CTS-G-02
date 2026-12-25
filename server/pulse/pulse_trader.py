@@ -509,7 +509,7 @@ class NoCore:
 
     class cfg:
         enabled = only = False
-        cost = 0.0015
+        cost = 0.001
         max_signal_age = 0.0
         max_open = fast_max_open = history_min = 0
 
