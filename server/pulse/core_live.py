@@ -85,6 +85,20 @@ class CoreConfig:
             auto_min=int(_num(ov, "coreBlockAutoMin", 15, 1, 200)),
             auto_pf=_num(ov, "coreBlockAutoPf", 1.1, 0.0, 5.0),
         )
+        # progressive 1m lanes: shortest targets, re-judged after every settled result
+        self.fast = bool(ov.get("coreFastEnabled", False))
+        self.fast_signals = core.signal_grid((1,), self.sigs, self.trends)
+        steps = sorted({max(1, min(10, x)) for x in _nums(ov.get("coreFastSteps"), (1, 2, 3, 4), int)})
+        self.fast_exits = core.exit_grid(steps, sorted({max(0.25, min(4.0, x)) for x in _nums(ov.get("coreFastSlRatios"), (1, 2, 3))}),
+                                         sorted({max(0.0, min(0.9, x)) for x in _nums(ov.get("coreFastTrails"), (0, 0.5))}))
+        ns = lambda key, d: tuple(sorted({int(max(0, min(200, x))) for x in _nums(ov.get(key), d, int)} - {0}))
+        sit = str(ov.get("coreFastSituation") or "any")
+        self.progress = core.Progress(
+            lane_n=ns("coreFastLaneN", (10, 50)), sym_n=ns("coreFastSymbolN", (5,)),
+            min_pf=_num(ov, "coreFastMinPf", 1.2, 1.0, 5.0),
+            situation=sit if sit in core.SITUATIONS else "any",
+            max_age_h=int(_num(ov, "coreFastHistoryH", 48, 12, 168)),
+        )
 
     def signals(self) -> List[core.Signal]:
         return core.signal_grid(self.tfs, self.sigs, self.trends)
@@ -112,6 +126,9 @@ class CoreEngine:
         self.emitted: Dict[Tuple[str, str], float] = {}
         self._lock = threading.RLock()
         self._sig_key: Tuple = ()
+        self._fast_key: Tuple = ()
+        self.fast_stats: Dict[str, Any] = {}
+        self._fast_bar = 0.0
         self._load_state()
 
     # ── config and state ──────────────────────────────────────────────────
@@ -120,6 +137,7 @@ class CoreEngine:
         cfg = CoreConfig(ov)
         key = (tuple(cfg.tfs), tuple(cfg.sigs), cfg.trends, tuple(cfg.steps), tuple(cfg.ratios), tuple(cfg.trails),
                cfg.gate, cfg.cost, cfg.sl_min, cfg.enabled)
+        fast_key = (cfg.fast, tuple(cfg.fast_exits), cfg.progress)
         with self._lock:
             self.cfg = cfg
             self.relations.cfg = cfg.block
@@ -127,6 +145,9 @@ class CoreEngine:
                 self._sig_key = key
                 self.lanes, self.lane_stats = [], []
                 self.last_requalify = 0.0
+            if fast_key != self._fast_key:
+                self._fast_key = fast_key
+                self.fast_stats = {}
 
     def _load_state(self) -> None:
         try:
@@ -282,6 +303,64 @@ class CoreEngine:
         out.sort(key=lambda r: (r["rank"], r["symbol"]))
         return out
 
+    # ── progressive 1m lanes ──────────────────────────────────────────────
+
+    def fast_now(self, now: Optional[float] = None, on_step: Optional[Callable[[], None]] = None) -> List[Dict[str, Any]]:
+        """Once per closed minute: rebuild every 1m lane's settled results and gate what fired on it.
+        Same progress_table/progress_gate as the simulation."""
+        t0 = time.time()
+        now = t0 if now is None else now
+        cfg = self.cfg
+        if not (cfg.enabled and cfg.fast):
+            return []
+        with self._lock:
+            items = [(s, b) for s, b in self.bars.items() if len(b) >= 2 * DAY_MIN]
+        if not items:
+            return []
+        newest = max(float(b[-1, core.T]) for _, b in items)
+        if newest <= self._fast_bar or now - (newest + 60.0) > cfg.max_signal_age:
+            return []
+        self._fast_bar = newest
+        keep = (cfg.progress.max_age_h + 24) * 60
+        names = [s for s, _ in items]
+        rows = [(i, b[-keep:], {}) for i, (_s, b) in enumerate(items)]
+        best: Dict[str, Dict[str, Any]] = {}
+        settled = fired = passed = 0
+        gp = gl = 0.0
+        for sg in cfg.fast_signals:
+            tb = core.progress_table(rows, sg, cfg.fast_exits, cfg.cost, cfg.sl_min)
+            if not len(tb["ex"]):
+                continue
+            net = tb["net"][np.isfinite(tb["tout"])]
+            settled += len(net)
+            gp += float(net[net > 0].sum())
+            gl += float(-net[net < 0].sum())
+            pend = np.flatnonzero(tb["pending"])
+            pend = pend[tb["tin"][pend] == newest + 60.0]
+            fired += len(pend)
+            ok, score = core.progress_gate(tb, cfg.progress, pend)
+            for row, sc in zip(pend[ok], score[ok]):
+                passed += 1
+                sym = names[int(tb["sym"][row])]
+                if sym in best and best[sym]["score"] >= sc:
+                    continue
+                ex = cfg.fast_exits[int(tb["ex"][row])]
+                tp, sl, arm, give, hold = ex.fracs(cfg.cost, cfg.sl_min)
+                best[sym] = {"symbol": sym, "dir": int(tb["dir"][row]), "lane": f"{sg.key}|{ex.key}",
+                             "indication": sg.key, "exit": ex.key, "tp": tp, "sl": sl, "arm": arm, "give": give,
+                             "holdS": hold * 60, "t": newest + 60.0, "score": float(sc)}
+            if on_step:
+                on_step()
+        with self._lock:
+            self.fast_stats = {"lanes": len(cfg.fast_signals) * len(cfg.fast_exits), "symbols": len(items),
+                               "settled": settled, "fired": fired, "passed": passed, "entries": len(best),
+                               "pooledPf": round(core.pf_of(gp, gl), 3), "ms": round((time.time() - t0) * 1000.0),
+                               "at": newest + 60.0}
+        out = sorted(best.values(), key=lambda r: (-r["score"], r["symbol"]))
+        for r in out:
+            r["rank"] = 0
+        return out
+
     # ── peak for trailing: from closed bars only, as the simulation does ──
 
     def peak_since(self, symbol: str, since: float, direction: int) -> float:
@@ -320,5 +399,8 @@ class CoreEngine:
                 "block": {"enabled": cfg.block.enabled, "sources": list(cfg.block.sources),
                           "ratio": cfg.block.ratio, "maxMult": cfg.block.max_mult,
                           "raised": {a: len(v) for (a, _), v in self.relations.raised.items()}},
+                "fast": {"enabled": cfg.fast, "laneN": list(cfg.progress.lane_n), "symbolN": list(cfg.progress.sym_n),
+                         "minPf": cfg.progress.min_pf, "situation": cfg.progress.situation,
+                         "historyH": cfg.progress.max_age_h, **self.fast_stats},
                 "error": self.error,
             }

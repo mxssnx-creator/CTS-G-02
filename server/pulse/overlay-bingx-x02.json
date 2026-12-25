@@ -216,5 +216,31 @@
   "coreBlockSteps": 7,
   "coreBlockAutoN": 30,
   "coreBlockAutoMin": 15,
-  "coreBlockAutoPf": 1.1
+  "coreBlockAutoPf": 1.1,
+  "coreFastEnabled": true,
+  "coreFastSteps": [
+    1,
+    2,
+    3,
+    4
+  ],
+  "coreFastSlRatios": [
+    1,
+    2,
+    3
+  ],
+  "coreFastTrails": [
+    0,
+    0.5
+  ],
+  "coreFastLaneN": [
+    10,
+    50
+  ],
+  "coreFastSymbolN": [
+    5
+  ],
+  "coreFastMinPf": 1.2,
+  "coreFastSituation": "any",
+  "coreFastHistoryH": 48
 }

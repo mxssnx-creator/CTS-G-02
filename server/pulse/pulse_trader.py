@@ -679,6 +679,7 @@ class Pulse:
         self.exits = ExitBook()
         self.core = CoreEngine(CORE_PATH, log=log)
         self.core_queue: Deque[Dict[str, Any]] = deque(maxlen=400)
+        self.core_eval: Optional[threading.Thread] = None
         self._core_stop = False
         self.core_tried: Dict[str, float] = {}
         self.core_fired = self.core_filled = self.core_rejected = self.core_late = self.core_capped = self.core_foreign = 0
@@ -4018,22 +4019,35 @@ class Pulse:
                     have = [s for s in symbols if self.core.depth(s) > 0]
                     behind = minute * 60 - min([self.core.last_t(s) for s in have] or [minute * 60])
                     self._core_fetch(have, max(3, min(1440, int(behind // 60) + 2)))
-                    for sig in self.core.signals_now():
-                        self.core_queue.append(sig)
-                        self.core_fired += 1
-                    if self.core_queue:
-                        self.bump("core")
+                    # window lanes first: they own the seats, progressive 1m lanes fill the rest
+                    for batch in (self.core.signals_now, lambda: self.core.fast_now(on_step=lambda: time.sleep(0))):
+                        for sig in batch():
+                            self.core_queue.append(sig)
+                            self.core_fired += 1
+                        if self.core_queue:
+                            self.bump("core")
                 ready = sum(1 for s in symbols if self.core.depth(s) >= self.core.cfg.history_min - 30)
-                if self.core.due() and ready >= max(1, int(len(symbols) * 0.8)):
+                busy = self.core_eval is not None and self.core_eval.is_alive()
+                if not busy and self.core.due() and ready >= max(1, int(len(symbols) * 0.8)):
+                    # its own thread: a full re-evaluation takes longer than a signal stays fresh
                     self.core.keep(set(symbols) | set(self.open))
-                    self.core.requalify(on_step=lambda: time.sleep(0))
-                    self.core.error = ""
+                    self.core_eval = threading.Thread(target=self._core_requalify, name="core-eval", daemon=True)
+                    self.core_eval.start()
                 elif not need:
                     time.sleep(0.5)
             except Exception:
                 self.core.error = traceback.format_exc()[-300:]
                 log("CORE loop " + self.core.error)
                 time.sleep(5.0)
+
+    def _core_requalify(self) -> None:
+        try:
+            self.core.requalify(on_step=lambda: time.sleep(0))
+            self.core.error = ""
+        except Exception:
+            self.core.error = traceback.format_exc()[-300:]
+            log("CORE eval " + self.core.error)
+            self.core.last_requalify = time.time()  # retry on the next schedule, not in a tight loop
 
     def foreign_holds(self, sym: str) -> bool:
         """Another system has a position (as of the last reconcile) or a resting order here."""

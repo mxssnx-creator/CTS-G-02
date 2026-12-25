@@ -495,6 +495,99 @@ def pick_lanes(order: np.ndarray, n_exits: int, gate: Gate) -> List[int]:
     return out
 
 
+# ── progressive 1m lanes: re-judged after every settled result ────────────────
+
+SITUATIONS = ("any", "loss1", "loss2", "loss3", "win1", "win2")
+
+
+@dataclass(frozen=True)
+class Progress:
+    """Gate read at each entry from results already settled at that moment."""
+    lane_n: Tuple[int, ...] = (10, 50)   # last-N of the lane across all symbols, every N must pass
+    sym_n: Tuple[int, ...] = (5,)        # last-N of the lane on this symbol
+    min_pf: float = 1.2
+    situation: str = "any"               # state of (lane, symbol): after k losses / wins in a row
+    max_age_h: int = 48                  # older results no longer count
+
+
+def progress_table(items: Sequence[Tuple[int, np.ndarray, Dict]], sg: Signal, exits: Sequence[Exit],
+                   cost: float, sl_min: float) -> Dict[str, np.ndarray]:
+    """All positions of one signal x every exit on items = [(symbol_no, 1m bars, series cache)].
+    tout is +inf while open. `pending` rows fired on the newest bar: entry is the next minute."""
+    cols: Dict[str, List[np.ndarray]] = {k: [] for k in ("ex", "sym", "dir", "tin", "tout", "net", "ls", "ws", "pending")}
+
+    def put(**kv) -> None:
+        for k, v in kv.items():
+            cols[k].append(v)
+
+    for sym, bars, cache in items:
+        idx, dirs = signal_events(cache, bars, sg.sig, sg.tf, sg.trend)
+        if not len(idx):
+            continue
+        o, h, l, c = (np.ascontiguousarray(bars[:, k]) for k in (O, H, L, C))
+        t = bars[:, T]
+        for ei, ex in enumerate(exits):
+            ev, xi, ret, _why = run_exit(o, h, l, c, idx, dirs, ex, cost, sl_min)
+            m = len(ev)
+            done = xi >= 0
+            net = np.where(done, ret - cost, np.nan)
+            pos = np.arange(m)
+            won = done & (ret - cost > 0)
+            last_win = np.maximum.accumulate(np.where(won, pos, -1)) if m else pos
+            last_loss = np.maximum.accumulate(np.where(~won, pos, -1)) if m else pos
+            ls = pos - last_win       # losses in a row INCLUDING this row
+            ws = pos - last_loss
+            if m:
+                put(ex=np.full(m, ei), sym=np.full(m, sym), dir=dirs[ev], tin=t[idx[ev]] + 60.0,
+                    tout=np.where(done, t[np.maximum(xi, 0)] + 60.0, np.inf), net=net,
+                    ls=np.concatenate([[0], ls[:-1]]), ws=np.concatenate([[0], ws[:-1]]),
+                    pending=np.zeros(m, bool))
+            if idx[-1] == len(bars) - 1 and (not m or done[-1]):
+                put(ex=np.array([ei]), sym=np.array([sym]), dir=dirs[-1:], tin=t[-1:] + 60.0,
+                    tout=np.array([np.inf]), net=np.array([np.nan]),
+                    ls=ls[-1:] if m else np.zeros(1, int), ws=ws[-1:] if m else np.zeros(1, int),
+                    pending=np.ones(1, bool))
+    return {k: (np.concatenate(v) if v else np.zeros(0)) for k, v in cols.items()}
+
+
+def progress_gate(tb: Dict[str, np.ndarray], prog: Progress, rows: Optional[np.ndarray] = None
+                  ) -> Tuple[np.ndarray, np.ndarray]:
+    """(allowed, score) for the given rows (all by default). Score = weakest window PF."""
+    rows = np.arange(len(tb["ex"])) if rows is None else rows
+    if not len(rows):
+        return np.zeros(0, bool), np.zeros(0)
+    ex, sym = tb["ex"].astype(np.int64), tb["sym"].astype(np.int64)
+    ok = np.ones(len(rows), bool)
+    if prog.situation != "any":
+        col, k = tb["ls" if prog.situation.startswith("loss") else "ws"], int(prog.situation[-1])
+        ok &= col[rows] >= k
+    score = np.full(len(rows), 99.0)
+    settled = np.isfinite(tb["tout"])
+    base = float(tb["tin"].min()) - 1.0
+    span = 1e9
+    qt = tb["tin"][rows] - base
+    for group, windows in ((ex, prog.lane_n), (ex * 100_000 + sym, prog.sym_n)):
+        if not windows:
+            continue
+        g, x, net = group[settled], tb["tout"][settled] - base, tb["net"][settled]
+        order = np.lexsort((x, g))
+        key = g[order] * span + x[order]
+        r = net[order]
+        cg = np.concatenate([[0.0], np.cumsum(np.maximum(r, 0.0))])
+        cl = np.concatenate([[0.0], np.cumsum(np.maximum(-r, 0.0))])
+        gq = group[rows] * span
+        end = np.searchsorted(key, gq + qt, side="right")
+        first = np.searchsorted(key, gq + np.maximum(qt - prog.max_age_h * 3600.0, 0.0), side="left")
+        for n in windows:
+            a = np.maximum(end - n, first)
+            gp, gl = cg[end] - cg[a], cl[end] - cl[a]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                pf = np.where(gl > 1e-12, gp / np.maximum(gl, 1e-12), np.where(gp > 0, 99.0, 0.0))
+            ok &= (end - first >= n) & (pf >= prog.min_pf)
+            score = np.minimum(score, pf)
+    return ok, score
+
+
 # ── Block: independent relations, each its own stack on one shared parent ─────
 
 BLOCK_SOURCES = ("overall", "symbol", "direction", "indication", "config")

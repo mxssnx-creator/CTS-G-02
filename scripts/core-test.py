@@ -129,5 +129,34 @@ for _ in range(8):
     auto.record("A", 1, "i", "e", 0.01)
 check("block-auto-stops-raising", auto.volume("A", 1, "i", "e")[0] == 1.0, str(auto.volume("A", 1, "i", "e")))
 
+# progressive 1m lanes: only settled results are read, and live picks what the simulation picks
+prog = core.Progress(lane_n=(5, 10), sym_n=(3,), min_pf=1.0, max_age_h=48)
+exits = core.exit_grid((1, 2), (1,), (0,))
+sg = core.Signal("streak-4", 1, False)
+series = {s: walk(n=5000, seed=k) for k, s in enumerate(("A-USDT", "B-USDT", "C-USDT"))}
+full = core.progress_table([(k, b, {}) for k, b in enumerate(series.values())], sg, exits, 0.0005, 0.005)
+ok, _sc = core.progress_gate(full, prog)
+gated = {(int(full["sym"][i]), int(full["ex"][i]), full["tin"][i]) for i in np.flatnonzero(ok)}
+wrong, seen = 0, 0
+times = sorted({t for _s, _e, t in gated if t > series["A-USDT"][3000, 0]})[:25]
+for tin in times:
+    cut = [(k, b[b[:, 0] < tin], {}) for k, b in enumerate(series.values())]
+    tb = core.progress_table(cut, sg, exits, 0.0005, 0.005)
+    pend = np.flatnonzero(tb["pending"])
+    pend = pend[tb["tin"][pend] == tin]
+    pok, _ = core.progress_gate(tb, prog, pend)
+    live = {(int(tb["sym"][i]), int(tb["ex"][i]), tin) for i in pend[pok]}
+    want = {g for g in gated if g[2] == tin}
+    seen += len(want)
+    wrong += live != want
+check("fast-live-equals-sim", wrong == 0 and seen > 0, f"minutes={len(times)} entries={seen} differing={wrong}")
+one_tb = {"ex": np.zeros(3), "sym": np.zeros(3), "tin": np.array([60.0, 120.0, 9000.0]),
+          "tout": np.array([600.0, np.inf, np.inf]), "net": np.array([0.01, np.nan, np.nan]),
+          "ls": np.zeros(3), "ws": np.zeros(3)}
+g1 = core.Progress(lane_n=(1,), sym_n=(), min_pf=1.0, max_age_h=2)
+check("fast-settled-only-and-age", list(core.progress_gate(one_tb, g1)[0]) == [False, False, False])
+g2 = core.Progress(lane_n=(1,), sym_n=(), min_pf=1.0, max_age_h=3)
+check("fast-settled-result-opens", list(core.progress_gate(one_tb, g2)[0]) == [False, False, True])
+
 print(f"core-test {'FAIL ' + str(FAILS) if FAILS else 'all passed'}")
 raise SystemExit(1 if FAILS else 0)

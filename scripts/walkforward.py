@@ -243,7 +243,7 @@ class Sim:
         book's own last guard_h hours hold PF >= guard_pf. Paper continues while flat, so the
         guard re-opens by itself."""
         import heapq
-        ne = len(self.cfg.exits)
+        ne = len(self.cfg.exits) if block else 0
         open_until: Dict[Tuple[str, int], float] = {}
         paper_until: Dict[Tuple[str, int], float] = {}
         pending: List[Tuple[float, int, Tuple, bool, Dict]] = []
@@ -323,6 +323,47 @@ class Sim:
         }
 
 
+def fast_worker(job: Tuple[Cfg, List[str], int]) -> Tuple[List[Tuple], int, float, float]:
+    """One 1m signal over all symbols: the best gated candidate per (symbol, minute)."""
+    cfg, symbols, si = job
+    live = cfg.live
+    items = [(i, load(cfg.data, s), {}) for i, s in enumerate(symbols)]
+    tb = core.progress_table(items, live.fast_signals[si], live.fast_exits, cfg.cost, cfg.sl_min)
+    if not len(tb["ex"]):
+        return [], 0, 0.0, 0.0
+    rows = np.flatnonzero(~tb["pending"].astype(bool))
+    done = tb["net"][rows][np.isfinite(tb["tout"][rows])]
+    ok, score = core.progress_gate(tb, live.progress, rows)
+    ok &= np.isfinite(tb["tout"][rows])
+    out = [(float(tb["tin"][r]), -float(sc), (si * len(live.fast_exits) + int(tb["ex"][r]), symbols[int(tb["sym"][r])],
+            float(tb["tin"][r]), float(tb["tout"][r]), float(tb["net"][r]), int(tb["dir"][r])))
+           for r, sc in zip(rows[ok], score[ok])]
+    return out, len(done), float(done[done > 0].sum()), float(-done[done < 0].sum())
+
+
+def fast_run(cfg: Cfg, symbols: List[str], jobs: int = 4, warmup_h: int = 48) -> Dict[str, Any]:
+    """Progressive 1m lanes over the whole history, filled chronologically like the live engine."""
+    best: Dict[Tuple[float, str], Tuple] = {}
+    settled, gp, gl = 0, 0.0, 0.0
+    with Pool(jobs) as pool:
+        for out, n, g, l in pool.imap(fast_worker, [(cfg, symbols, i) for i in range(len(cfg.live.fast_signals))]):
+            settled, gp, gl = settled + n, gp + g, gl + l
+            for c in out:
+                key = (c[0], c[2][1])
+                if key not in best or c[1] < best[key][1]:
+                    best[key] = c
+    t0 = float(min(load(cfg.data, s)[0, core.T] for s in symbols) // 3600 * 3600)
+    t1 = float(max(load(cfg.data, s)[-1, core.T] for s in symbols))
+    start = t0 + warmup_h * 3600
+    cands = sorted((c for c in best.values() if c[0] >= start), key=lambda c: (c[0], c[1], c[2][1]))
+    taken = Sim._portfolio(None, cands, cfg.live.max_open, False, 0, 1.0, 30, None)
+    weeks = [stats([r for r in taken if a <= r[2] < a + 604800], a, min(t1, a + 604800))
+             for a in np.arange(start, t1 - 86400, 604800)]
+    return {"lanes": len(cfg.live.fast_signals) * len(cfg.live.fast_exits), "settled": settled,
+            "allLanesPf": round(core.pf_of(gp, gl), 3), "gated": len(best),
+            "stats": stats(taken, start, t1), "weeks": weeks, "trades": taken}
+
+
 def lane_name(cfg: Cfg, li: int) -> str:
     ne = len(cfg.exits)
     return f"{cfg.signals[li // ne].key}|{cfg.exits[li % ne].key}"
@@ -343,6 +384,7 @@ def base_parser() -> argparse.ArgumentParser:
     p.add_argument("--trails", default="")
     p.add_argument("--sigs", default="")
     p.add_argument("--max-open", type=int)
+    p.add_argument("--fast", action="store_true", help="progressive 1m lanes (coreFast* keys)")
     p.add_argument("--step-hours", type=int, default=1)
     p.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     p.add_argument("--out", default="")
@@ -358,6 +400,15 @@ def main() -> None:
     live = cfg.live
     syms = symbols_of(a.data, a.symbols)
     t = time.time()
+    if a.fast:
+        res = fast_run(cfg, syms, a.jobs)
+        res.pop("trades")
+        print(f"{len(syms)} symbols, {res['lanes']} 1m lanes, {time.time() - t:.0f}s")
+        print(json.dumps(res))
+        if a.out:
+            with open(a.out, "w") as f:
+                json.dump({"symbols": syms, **res}, f, indent=1)
+        return
     sim = Sim(cfg, syms, a.jobs)
     print(f"{len(syms)} symbols, {cfg.hours} h, {len(cfg.signals) * len(cfg.exits)} lanes, buckets {time.time() - t:.0f}s")
     warm = max(live.gate.windows)
