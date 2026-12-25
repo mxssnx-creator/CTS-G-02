@@ -4444,8 +4444,8 @@ class Pulse(CorePositions):
             if pos.sl_oid or pos.tp_oid or getattr(pos, "sec_sl_oid", "") or getattr(pos, "sec_tp_oid", ""):
                 if not self._exchange_flat(pos):
                     continue
-            log(f"DROP stale local {sym} age={age:.0f}s")
-            self.open.pop(sym, None)
+            log(f"GONE on exchange {sym} age={age:.0f}s")
+            self.book_gone(pos)
             self.cooldown[sym] = time.time() + 90.0
         self.ignored_foreign = len(foreign)
         self.foreign_syms = {k.split(":")[0] for k in foreign}

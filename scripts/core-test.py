@@ -295,5 +295,13 @@ desk.core_sweep_orphans()
 check("core-orphans-own-only-second-look", not first and desk.api.cancelled == ["1003"]
       and desk.api.orders["1004"]["status"] == "NEW" and desk.api.orders[kept.sl_oid]["status"] == "NEW", f"{desk.api.cancelled}")
 
+desk = Desk()
+filled, unknown = _pos(desk, "g1", 1.0), _pos(desk, "g2", 1.0)
+desk.api.orders[filled.tp_oid].update(status="FILLED", avgPrice="101")
+desk.book_gone(filled)
+desk.book_gone(unknown)                                   # no fill to be found: booked at the mark (100)
+check("core-gone-position-is-booked", not desk.open and [c.reason for c in desk.closed][-2:] == ["tp", "exchange-closed"]
+      and abs(desk.closed[-1].pnl - 100.0 * -0.001) < 1e-9 and not desk.api.markets, f"{[(c.reason, c.pnl) for c in desk.closed]}")
+
 print(f"core-test {'FAIL ' + str(FAILS) if FAILS else 'all passed'}")
 raise SystemExit(1 if FAILS else 0)

@@ -147,6 +147,17 @@ class CorePositions:
                     pos.tp_oid = pos.sec_tp_oid = ""
         return False
 
+    def book_gone(self, pos: Any) -> None:
+        """A position the exchange no longer holds is always booked, never just forgotten: at the
+        fill of our stop or target when one is found, otherwise at the current price."""
+        if self.core_filled_exit(pos):
+            return
+        for oid in (pos.sl_oid, pos.tp_oid):
+            if oid:
+                self.core_cancel(pos, oid)
+        pos.sl_oid = pos.tp_oid = pos.sec_sl_oid = pos.sec_tp_oid = ""
+        self.close_pos(pos, self.px.get(pos.symbol) or pos.entry, "exchange-closed", exchange=False)
+
     def core_release(self, pos: Any) -> bool:
         """Before a market close: take down our own stop and target. False when one of them had
         already filled - the close is booked and no market order may follow."""
