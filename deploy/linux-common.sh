@@ -131,6 +131,10 @@ ensure_base_packages() {
   pkg_install_missing ca-certificates curl git rsync python3 "$redis"
   if [[ "$kind" == apt ]]; then
     pkg_install_missing gnupg redis-tools python3-venv || true
+    # lane core: numpy + a C compiler for its kernel; httpx / websocket for parallel feeds
+    pkg_install_missing python3-numpy gcc python3-httpx python3-websocket || true
+  else
+    pkg_install_missing python3-numpy gcc || true
   fi
   have python3 || die "python3 is required"
   have git || die "git is required"
@@ -277,6 +281,11 @@ restore_pulse_trader() {
   local pt_want="817f822b5d80d983e63b2dec87b1d634ad22d051"
   local pt_base="b3a9ff3c60c72864ac5558f488d7e6991bb31d76"
   local pt_patch="$CTS_G_ROOT/restore/pulse_trader.py.patch"
+  # A real engine that carries the lane core is newer than the pinned patch: never overwrite it.
+  if grep -q "from core_live import CoreEngine" "$pt" 2>/dev/null; then
+    skip "pulse_trader.py carries the lane core; pinned restore not needed"
+    return 0
+  fi
   if [[ "$(git hash-object "$pt" 2>/dev/null || true)" == "$pt_want" ]]; then
     skip "pulse_trader.py already current"
     return 0

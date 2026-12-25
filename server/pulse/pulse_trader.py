@@ -24,7 +24,11 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 from block_engine import BlockBook, calculate_block_volume_increment_ratio, calculate_block_minimum_profit_factor
 from coord_engine import Coordinator
 from bingx_fast import FastBingX, ErrorLog
-from core_live import CoreEngine
+try:
+    from core_live import CoreEngine
+except Exception as _core_exc:  # numpy missing: run without the lane core instead of not at all
+    CoreEngine = None  # type: ignore
+    CORE_IMPORT_ERROR = str(_core_exc)
 from modules import resolve as resolve_modules
 from position_cost import last_n_cost_pf, resolve_sl_tp, POSITION_COST_PCT_DEFAULT, cost_as_frac, net_pnl_pct, net_pnl_usdt
 from indication_engine import IndicationBook, self_test as indication_self_test, TIMEFRAMES
@@ -493,6 +497,22 @@ class Contract:
     max_lev: int = 150
 
 
+class NoCore:
+    """Stand-in when the lane core cannot be imported: always off."""
+
+    class cfg:
+        enabled = only = False
+        cost = 0.0015
+        max_signal_age = 0.0
+        max_open = fast_max_open = history_min = 0
+
+    def load(self, ov: Any) -> None:
+        pass
+
+    def snapshot(self) -> Dict[str, Any]:
+        return {"enabled": False, "error": "lane core unavailable: numpy missing"}
+
+
 @dataclass
 class Position:
     symbol: str
@@ -678,7 +698,11 @@ class Pulse:
         self.variants = VariantBook()
         self.sets = SetBook()
         self.exits = ExitBook()
-        self.core = CoreEngine(CORE_PATH, log=log)
+        if CoreEngine is None:
+            log(f"CORE unavailable: {CORE_IMPORT_ERROR} (install python3-numpy)")
+            self.core = NoCore()
+        else:
+            self.core = CoreEngine(CORE_PATH, log=log)
         self.core_queue: Deque[Dict[str, Any]] = deque(maxlen=400)
         self.core_eval: Optional[threading.Thread] = None
         self._core_stop = False
@@ -3966,7 +3990,11 @@ class Pulse:
                 if end_ms:
                     q["endTime"] = str(end_ms)
                 reqs.append(("/openApi/swap/v3/quote/klines", q))
-            for _path, extra, body in self.api.gather_public(reqs, timeout=8.0):
+            got_rows = self.api.gather_public(reqs, timeout=8.0)
+            if all((b or {}).get("msg") == "async-offline" for _p, _e, b in got_rows):
+                # no httpx: fetch one by one rather than silently going stale
+                got_rows = [(path, q, self.api.public(path, q)) for path, q in reqs]
+            for _path, extra, body in got_rows:
                 self._note_kline_ban(body if isinstance(body, dict) else {})
                 rows = []
                 for r in ((body or {}).get("data") or []):
@@ -3984,33 +4012,35 @@ class Pulse:
     def _core_backfill(self, symbols: List[str]) -> None:
         """Page 1m history back to coreHistoryDays for symbols that do not have it yet."""
         want = self.core.cfg.history_min
-        for sym in symbols:
+        now_ms = int(time.time() // 60) * 60_000
+        # fixed page ends, so all pages of several symbols can be fetched side by side
+        reqs = [("/openApi/swap/v3/quote/klines",
+                 {"symbol": sym, "interval": "1m", "limit": "1440", "endTime": str(now_ms - k * 1440 * 60_000)})
+                for sym in symbols for k in range(want // 1440 + 1)]
+        rows: Dict[str, List[Tuple[float, ...]]] = {}
+        failed: set = set()
+        for i in range(0, len(reqs), 8):
             if self._core_stop or time.time() < self.kline_ban:
                 return
-            end_ms = None
-            pages: List[int] = []
-            rows_all: List[Tuple[float, ...]] = []
-            for _ in range(want // 1440 + 2):
-                q = {"symbol": sym, "interval": "1m", "limit": "1440"}
-                if end_ms:
-                    q["endTime"] = str(end_ms)
-                body = self.api.public("/openApi/swap/v3/quote/klines", q)
+            t0 = time.time()
+            got = self.api.gather_public(reqs[i:i + 8], timeout=10.0)
+            if all((b or {}).get("msg") == "async-offline" for _p, _e, b in got):
+                got = [(path, q, self.api.public(path, q)) for path, q in reqs[i:i + 8]]
+            for _path, q, body in got:
                 self._note_kline_ban(body if isinstance(body, dict) else {})
-                data = (body or {}).get("data") or []
-                if not data:
-                    break
-                for r in data:
-                    rows_all.append((int(r["time"]) / 1000.0, float(r["open"]), float(r["high"]),
-                                     float(r["low"]), float(r["close"]), float(r.get("volume") or 0)))
-                first = min(int(r["time"]) for r in data)
-                pages.append(first)
-                if len(rows_all) >= want or (end_ms and first >= end_ms):
-                    break
-                end_ms = first - 1
-                time.sleep(0.12)
-            if rows_all:
-                self.core.ingest(sym, rows_all)
-            self.core_tried[sym] = time.time()
+                if (body or {}).get("code") != 0:
+                    failed.add(q["symbol"])
+                    continue
+                for r in (body.get("data") or []):
+                    rows.setdefault(q["symbol"], []).append(
+                        (int(r["time"]) / 1000.0, float(r["open"]), float(r["high"]),
+                         float(r["low"]), float(r["close"]), float(r.get("volume") or 0)))
+            time.sleep(max(0.0, 8 / 11.0 - (time.time() - t0)))  # stay under the public rate limit
+        for sym in symbols:
+            if rows.get(sym):
+                self.core.ingest(sym, rows[sym])
+            if sym not in failed:
+                self.core_tried[sym] = time.time()  # a failed page is retried on the next pass
 
     def _core_loop(self) -> None:
         """Keep history current, re-evaluate every lane on schedule, queue fresh signals each minute."""
@@ -4025,7 +4055,7 @@ class Pulse:
                         if self.core.depth(s) < self.core.cfg.history_min - 30
                         and time.time() - self.core_tried.get(s, 0) > 3600]
                 if need:
-                    self._core_backfill(need[:6])
+                    self._core_backfill(need[:8])
                 minute = int((time.time() - 2.0) // 60)
                 if minute != last_minute:
                     last_minute = minute
