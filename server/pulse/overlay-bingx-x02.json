@@ -112,7 +112,7 @@
     "exec.batch": true
   },
   "useMaxLeverage": true,
-  "setMinStep": 2,
+  "setMinStep": 3,
   "setStepMax": 30,
   "setStepAdapt": false,
   "trailMinStep": 3,

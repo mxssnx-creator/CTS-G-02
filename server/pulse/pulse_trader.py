@@ -156,16 +156,49 @@ STAGGER_S = 0.12
 DD_HALT = 0.18
 EQ_MIN = 0.20
 RECV = 5000
-TAG = os.environ.get("PULSE_TAG", "").strip() or "G" + (
-    CONN_SHORT.split("-")[-1]
-    if CONN_SHORT.split("-")[-1].startswith("x")
-    else "x01"
-)
+
+
+def order_tag() -> str:
+    """Exchange tracking tag of THIS system, the prefix of every order id: env PULSE_TAG, else the overlay's
+    "orderTag" (read at start only), else from the connection name. It must be unique per engine on an
+    account: an engine treats every order carrying its tag as its own."""
+    tag = os.environ.get("PULSE_TAG", "").strip()
+    if not tag:
+        try:
+            with open(OVERLAY_PATH) as f:
+                tag = str(json.load(f).get("orderTag") or "").strip()
+        except (OSError, ValueError, AttributeError):
+            tag = ""
+    if re.fullmatch(r"[A-Za-z0-9]{3,8}", tag):
+        return tag
+    tail = CONN_SHORT.split("-")[-1]
+    return "G" + (tail if tail.startswith("x") else "x01")
+
+
+TAG = order_tag()
 # overlay "sharedAccount": another engine or a person trades the same account. Orders are then
 # sized to OUR quantity (never "close the whole side") and symbols they hold are not entered.
 SHARED_ACCOUNT = False
 SL_TYPES = {"STOP_MARKET", "STOP", "TRIGGER_MARKET"}
 TP_TYPES = {"TAKE_PROFIT_MARKET", "TAKE_PROFIT", "TP_MARKET"}
+
+
+_NONCE_LOCK = threading.Lock()
+_nonce_ms = 0
+
+
+def unique_nonce() -> str:
+    """Order-id tail that cannot repeat: a strictly increasing millisecond in base 36 (also across
+    restarts), then 3 random characters against a second process with the same tag."""
+    global _nonce_ms
+    with _NONCE_LOCK:
+        _nonce_ms = max(int(time.time() * 1000), _nonce_ms + 1)
+        n = _nonce_ms
+    digits, out = string.digits + string.ascii_lowercase, ""
+    while n:
+        n, r = divmod(n, 36)
+        out = digits[r] + out
+    return out + "".join(random.choices(digits, k=3))
 
 
 def real_oid(v: Any) -> str:
@@ -1119,7 +1152,7 @@ class Pulse(CorePositions):
             except Exception:
                 idx = -1
         ix = f"{max(0, idx):03d}"
-        nonce = "".join(random.choices(string.ascii_lowercase + string.digits, k=5))
+        nonce = unique_nonce()
         return f"{TAG}{kind}{p}{sl}{tr}{st}{ix}{nonce}"[:32]
 
     def cid_ours(self, cid: str) -> bool:

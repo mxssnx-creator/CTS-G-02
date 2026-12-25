@@ -126,7 +126,7 @@
   "setMinSamples": 12,
   "setReactivate": true,
   "setMaxActive": 0,
-  "setMinStep": 2,
+  "setMinStep": 3,
   "setStepMax": 30,
   "setStepAdapt": true,
   "trailMinStep": 3,
