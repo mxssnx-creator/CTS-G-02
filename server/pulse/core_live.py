@@ -56,7 +56,7 @@ class CoreConfig:
             sigs = [x.strip() for x in sigs.split(",") if x.strip()]
         self.sigs = [s for s in sigs if s in core.SIGNALS] or list(core.DEFAULT_SIGNALS)
         self.trends = (False, True) if ov.get("coreTrendVariants", True) else (False,)
-        self.steps = sorted({max(1, min(40, x)) for x in _nums(ov.get("coreSteps"), (1, 2, 3, 4, 6, 9, 14, 20), int)})
+        self.steps = sorted({max(1, min(40, x)) for x in _nums(ov.get("coreSteps"), (6, 9, 14, 20), int)})
         self.ratios = sorted({max(0.25, min(4.0, x)) for x in _nums(ov.get("coreSlRatios"), (1, 2, 3))})
         self.trails = sorted({max(0.0, min(0.9, x)) for x in _nums(ov.get("coreTrails"), (0, 0.5))})
         windows = [max(2, min(336, x)) for x in _nums(ov.get("coreWindowsH"), (72, 168), int)][:4]

@@ -67,16 +67,30 @@ MAIN_VARIANT = (24, 1, 50, "hourly", 1)
 _data: list = []
 
 
+def disabled() -> dict:
+    """server/pulse/disabled_configs.json; PULSE_ALL_SIGNALS=1 simulates everything anyway."""
+    if os.environ.get("PULSE_ALL_SIGNALS"):
+        return {}
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server", "pulse", "disabled_configs.json")) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
 def exits_of(rng: str) -> list:
     """[(exit with its own stop and hold limit, base unit number, variant number)]"""
     if rng in ("core", "engine"):
         rng = "short"
     kinds = [(s, 0, 0) for s in STEPS[rng]] + [(0, a, g) for a, g in TRAILS[rng]]
     out = []
+    off = disabled()
     for step, arm, give in kinds:
+        if step in off.get("tpSteps", ()):
+            continue
         unit = BASE_UNITS.index(f"Trail {arm}-{give}" if arm else f"TP {step}")
         for v, (ratio, factor, dca) in enumerate(VARIANTS):
-            if dca and arm:
+            if dca and (arm or off.get("dca")):
                 continue                                        # DCA has its own target, no trailing
             ex = core.Exit(step, ratio, 0.0, arm_steps=arm, give_steps=give)
             out.append((replace(ex, hold=max(5, int(ex.fracs(0.001, 0.005)[4] * factor))), unit, v))
@@ -116,6 +130,8 @@ def positions(sig: str, tf: int, trend: bool, exits: list, cost: float, sl_min: 
     cols: list = []
     sg = core.Signal(sig, tf, trend)
     for sym, bars in enumerate(_data):
+        if len(bars) < 500:                                       # not listed (long enough) in this span
+            continue
         idx, dirs = signals(sym, bars, sg)
         if not len(idx):
             continue
