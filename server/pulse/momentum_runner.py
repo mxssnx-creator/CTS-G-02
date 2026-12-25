@@ -9,7 +9,7 @@ No stop loss: the tested strategy has none; each position is small and the next 
   python3 server/pulse/momentum_runner.py plan        # what would change, no orders
   python3 server/pulse/momentum_runner.py rebalance   # trade the changes
   python3 server/pulse/momentum_runner.py status      # open book and result so far
-  python3 server/pulse/momentum_runner.py close       # close the runner's own positions
+  python3 server/pulse/momentum_runner.py close       # close the runner's own positions, nothing else
 """
 from __future__ import annotations
 
@@ -31,6 +31,8 @@ LIVE_DATA = "https://open-api.bingx.com"          # public market data only
 DIR = os.environ.get("MOMENTUM_DIR", "/opt/grok-x01-pulse/momentum_x02")
 LOOKBACK_H, FRAC, MIN_HISTORY_H, UNIVERSE = 336, 0.2, 24 * 90, 150
 ORDER = "/openApi/swap/v2/trade/order"
+TAG = "mom"                                        # client order id prefix: these orders are the runner's
+FIRST_DAY_MS = 1798156800000                       # 2026-12-25 00:00 UTC, the first day it traded
 
 
 def select(closes: Dict[str, np.ndarray], dollar_week: Dict[str, float]) -> Tuple[List[str], List[str]]:
@@ -73,18 +75,51 @@ class Runner:
             json.dump(self.book, f, indent=1)
         os.replace(tmp, self.book_path)
 
+    def exchange(self) -> Dict[Tuple[str, str], float]:
+        """Every open quantity on the account by (symbol, side), ours or not."""
+        rows = self._ok(self.api.get("/openApi/swap/v2/user/positions")) or []
+        return {(p["symbol"], p["positionSide"]): float(p.get("positionAmt") or 0) for p in rows
+                if float(p.get("positionAmt") or 0) > 0}
+
     def recover(self) -> None:
-        """No book (new container): this demo account is used by the runner alone, so its open positions are
-        the book. Never done while a book exists."""
+        """No book (new container): rebuild it from the runner's own filled orders (client id "mom...") only,
+        never from whatever happens to be open on the account."""
         if os.path.exists(self.book_path):
             return
-        for p in self._ok(self.api.get("/openApi/swap/v2/user/positions")) or []:
-            qty = float(p.get("positionAmt") or 0)
+        now, step = int(time.time() * 1000), 3_600_000
+        seen: Dict[str, Dict[str, Any]] = {}
+        spans = [(t, min(now, t + step - 1)) for t in range(FIRST_DAY_MS, now, step)]
+        while spans:                                   # a full page means orders are missing: halve the span
+            start, end = spans.pop()
+            data = self._ok(self.api.get("/openApi/swap/v2/trade/allOrders",
+                                         {"startTime": start, "endTime": end, "limit": 1000})) or {}
+            got = data.get("orders") or []
+            if len(got) >= 1000 and end - start > 1000:
+                mid = (start + end) // 2
+                spans += [(start, mid), (mid + 1, end)]
+                continue
+            seen.update({str(o.get("orderId")): o for o in got})
+            time.sleep(0.25)
+        orders = list(seen.values())
+        own: Dict[Tuple[str, str], List[float]] = {}                       # (qty, entry)
+        for o in sorted(orders, key=lambda o: int(o.get("time") or 0)):
+            qty, px = float(o.get("executedQty") or 0), float(o.get("avgPrice") or 0)
+            if not str(o.get("clientOrderId") or o.get("clientOrderID") or "").lower().startswith(TAG) or qty <= 0:
+                continue
+            side = o["positionSide"]
+            have = own.setdefault((o["symbol"], side), [0.0, 0.0])
+            if (o["side"] == "BUY") == (side == "LONG"):
+                have[1] = (have[0] * have[1] + qty * px) / (have[0] + qty)
+                have[0] += qty
+            else:
+                have[0] = max(0.0, have[0] - qty)
+        live = self.exchange()
+        for (sym, side), (qty, entry) in own.items():
+            qty = min(qty, live.get((sym, side), 0.0))
             if qty > 0:
-                self.book["positions"][p["symbol"]] = {"side": p["positionSide"], "qty": qty,
-                                                       "entry": float(p.get("avgPrice") or 0), "t": time.time()}
+                self.book["positions"][sym] = {"side": side, "qty": qty, "entry": entry, "t": time.time()}
         if self.book["positions"]:
-            print(f"no book found: adopted {len(self.book['positions'])} open demo positions")
+            print(f"no book found: rebuilt {len(self.book['positions'])} positions from the runner's own orders")
 
     def history(self) -> Tuple[Dict[str, np.ndarray], Dict[str, float], Dict[str, float]]:
         tickers = self._ok(self.data.public("/openApi/swap/v2/quote/ticker"))
@@ -132,7 +167,7 @@ class Runner:
         """Market order for one side of one symbol: (filled quantity, average price)."""
         buy = (side == "LONG") == opening
         body = {"symbol": sym, "side": "BUY" if buy else "SELL", "positionSide": side, "type": "MARKET",
-                "quantity": str(qty), "clientOrderID": f"mom{int(time.time() * 1000)}{sym.split('-')[0]}"[:40]}
+                "quantity": str(qty), "clientOrderID": f"{TAG}{int(time.time() * 1000)}{sym.split('-')[0]}"[:40]}
         r = self.api.post(ORDER, body)
         if r.get("code") != 0:
             print(f"  {sym} {side} {'open' if opening else 'close'} refused: {r.get('code')} {str(r.get('msg'))[:120]}")
@@ -172,12 +207,13 @@ class Runner:
 
     def close(self, sym: str) -> None:
         p = self.book["positions"][sym]
-        qty, px = self.order(sym, p["side"], p["qty"], opening=False)
+        held = self.exchange().get((sym, p["side"]), 0.0)
+        if held <= 0:
+            print(f"  {sym} {p['side']}: no longer on the exchange, dropped from the book")
+            del self.book["positions"][sym]
+            return
+        qty, px = self.order(sym, p["side"], min(p["qty"], held), opening=False)      # never more than our own
         if qty <= 0:
-            live = self._ok(self.api.get("/openApi/swap/v2/user/positions", {"symbol": sym})) or []
-            if not any(x.get("positionSide") == p["side"] and float(x.get("positionAmt") or 0) > 0 for x in live):
-                print(f"  {sym} {p['side']}: no longer on the exchange, dropped from the book")
-                del self.book["positions"][sym]
             return
         sign = 1 if p["side"] == "LONG" else -1
         self.book["realized"] += sign * (px - p["entry"]) * min(qty, p["qty"])
@@ -188,6 +224,11 @@ class Runner:
 
     def rebalance(self) -> None:
         self.recover()
+        held = self.exchange()
+        gone = [s for s, p in self.book["positions"].items() if (s, p["side"]) not in held]
+        if gone and len(gone) * 2 >= len(self.book["positions"]):
+            raise RuntimeError(f"{len(gone)} of the runner's {len(self.book['positions'])} positions were closed "
+                               "from outside: nothing is changed")
         closing, opening, _last = self.plan()
         for sym in closing:
             self.close(sym)
@@ -196,7 +237,13 @@ class Runner:
         each = self.gross / n
         px = self.prices()
         opened = 0
+        own = {(s, p["side"]): p["qty"] for s, p in self.book["positions"].items()}
+        # a symbol someone else holds is left alone: leverage and margin type would change their position too
+        foreign = {s for (s, side), q in self.exchange().items() if q > own.get((s, side), 0.0) * 1.000001}
         for sym, side in opening:
+            if sym in foreign:
+                print(f"  {sym}: the account holds a position that is not the runner's, not touched")
+                continue
             if sym in self.book["positions"] or sym not in px:
                 continue                                              # still open (close failed) or no price
             qty = self.quantity(sym, each, px[sym])
