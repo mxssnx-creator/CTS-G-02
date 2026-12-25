@@ -67,7 +67,7 @@ def roll(by_settle: np.ndarray, by_entry: np.ndarray, window: int, bar: float, m
         daily.append(by_entry[pick, d].sum(axis=0))
         kept.append(int(pick.sum()))
     tot = np.array(daily).reshape(-1, 3)
-    n, gp, gl = tot.sum(axis=0)
+    n, gp, gl = (float(x) for x in tot.sum(axis=0))
     half = len(tot) // 2
     part = lambda a: round(core.pf_of(float(a[:, 1].sum()), float(a[:, 2].sum())), 3)
     return {"window_d": window, "bar": bar, "min_n": min_n, "trades": int(n), "pf": round(core.pf_of(gp, gl), 3),
@@ -108,7 +108,8 @@ def main() -> None:
         all_ = np.concatenate(chunks, axis=1)
         rows = [roll(all_[0], all_[1], w, bar, mn, start) for w in windows for bar in BARS for mn in MIN_N]
         every = all_[1][:, start:days].sum(axis=(0, 1))
-        report["ranges"][rng] = {"sets": all_.shape[1], "all_sets_pf": round(core.pf_of(every[1], every[2]), 3),
+        report["ranges"][rng] = {"sets": all_.shape[1],
+                                 "all_sets_pf": round(core.pf_of(float(every[1]), float(every[2])), 3),
                                  "variants": rows}
     np.savez_compressed(os.path.splitext(a.out)[0] + ".npz", **{r: np.concatenate(c, axis=1) for r, c in parts.items()},
                         **{r + "_names": np.array(n) for r, n in names.items()})

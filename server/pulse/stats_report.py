@@ -189,7 +189,8 @@ def occupancy(open_pos: Sequence[Any]) -> Dict[str, Any]:
             sym, side = str(getattr(p, "symbol", "")), str(getattr(p, "side", ""))
             pack = str(getattr(p, "pack", ""))
             sid = str(getattr(p, "set_id", ""))
-        key = f"{sym}|{side}|{pack}|{sid}"
+        lane = str((p.get("coreLane") or p.get("core_lane")) if isinstance(p, dict) else getattr(p, "core_lane", "") or "")
+        key = f"{sym}|{side}|{pack}|{sid or lane}"       # core lanes hold their own positions side by side
         keys.append(key)
         if key in seen:
             dup += 1

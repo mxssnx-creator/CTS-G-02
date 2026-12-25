@@ -178,6 +178,13 @@ import time as _time
 from collections import deque as _deque
 from unittest.mock import MagicMock
 import pulse_trader as pt
+import tempfile
+
+# the desk under test must never touch a running engine's book, trade log or journal
+_TMP = tempfile.mkdtemp(prefix="core-test-")
+pt.DIR = _TMP
+for _n in [n for n in dir(pt) if n.endswith("_PATH") or n == "STOP_ALL"]:
+    setattr(pt, _n, os.path.join(_TMP, os.path.basename(str(getattr(pt, _n)))))
 
 
 class FakeApi:
@@ -269,6 +276,24 @@ d, e = _pos(desk, "d", 1.0), _pos(desk, "e", 1.0)
 check("core-slot-per-lane", desk.core_slot({"symbol": "T-USDT", "lane": "d"}) is None
       and desk.core_slot({"symbol": "T-USDT", "lane": "f"}) == "T-USDT#f"
       and _pos(desk, "f", 1.0) and desk.core_slot({"symbol": "T-USDT", "lane": "g"}) is None, "")
+
+desk = Desk()
+old = _pos(desk, "old", 1.0)
+old.close_position, was = True, (old.sl_oid, old.tp_oid)
+desk.core_check_fills()
+check("core-old-controls-replaced", not old.close_position and desk.api.cancelled == list(was)
+      and old.sl_oid not in was and old.tp_oid not in was and old.controls_ok and not desk.api.markets, f"{desk.api.cancelled}")
+
+desk = Desk()
+kept = _pos(desk, "kept", 1.0)
+desk.api.post("x", {"type": "STOP_MARKET", "symbol": "T-USDT", "clientOrderID": pt.TAG.lower() + "u1"})
+desk.api.post("x", {"type": "STOP_MARKET", "symbol": "T-USDT", "clientOrderID": "someone-else"})
+desk.core_sweep_orphans()
+first = list(desk.api.cancelled)
+desk._oo_cache.clear()
+desk.core_sweep_orphans()
+check("core-orphans-own-only-second-look", not first and desk.api.cancelled == ["1003"]
+      and desk.api.orders["1004"]["status"] == "NEW" and desk.api.orders[kept.sl_oid]["status"] == "NEW", f"{desk.api.cancelled}")
 
 print(f"core-test {'FAIL ' + str(FAILS) if FAILS else 'all passed'}")
 raise SystemExit(1 if FAILS else 0)

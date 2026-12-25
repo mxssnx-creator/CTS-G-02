@@ -23,6 +23,7 @@ class CorePositions:
     _ctrl_payload: Any = None
     _extract_oid: Any = None
     _log: Any = None
+    _orphans: set = frozenset()
 
     # ── book ──────────────────────────────────────────────────────────────────
 
@@ -166,6 +167,9 @@ class CorePositions:
     def core_check_fills(self) -> None:
         """Look at the orders of positions whose stop or target is no longer resting."""
         now = time.time()
+        if now >= self.ctrl_skip.get("orphans", 0):
+            self.ctrl_skip["orphans"] = now + 60.0
+            self.core_sweep_orphans()
         held = [p for p in list(self.open.values()) if p.core_lane]
         if not held:
             return
@@ -174,7 +178,32 @@ class CorePositions:
             key = f"fill:{self.key_of(pos)}"
             if now < self.ctrl_skip.get(key, 0):
                 continue
+            if pos.close_position:                     # saved before per-position orders: replace them
+                self.ctrl_skip[key] = now + CHECK_S
+                if not self.core_filled_exit(pos) and self.core_release(pos):
+                    pos.close_position = False
+                    pos.sec_sl_oid = pos.sec_tp_oid = ""
+                    self.core_protect(pos)
+                continue
             if all(o and str(o) in resting for o in (pos.sl_oid, pos.tp_oid)):
                 continue
             self.ctrl_skip[key] = now + CHECK_S
             self.core_filled_exit(pos)
+
+    def core_sweep_orphans(self) -> None:
+        """Cancel our own stops and targets that no position in the book refers to. A leftover
+        order would close part of another position when it fires. Only orders carrying our own id
+        count, and only after two looks a minute apart."""
+        mine = {str(getattr(p, a, "") or "") for p in list(self.open.values())
+                for a in ("sl_oid", "tp_oid", "sec_sl_oid", "sec_tp_oid")}
+        found = set()
+        for o in self.list_orders():
+            oid = str(o.get("orderId") or o.get("orderID") or "")
+            kind = str(o.get("type") or "").upper()
+            if oid and oid not in mine and self.order_is_ours(o) and ("STOP" in kind or "TAKE_PROFIT" in kind):
+                found.add(oid)
+                if oid in self._orphans:
+                    self._log(f"ORPHAN cancel {o.get('symbol')} {kind} oid={oid}", every=5.0, key=f"orph:{o.get('symbol')}")
+                    self.api.delete(ORDER, {"symbol": o.get("symbol"), "orderId": oid})
+                    self._oo_cache.pop("*", None)
+        self._orphans = found
