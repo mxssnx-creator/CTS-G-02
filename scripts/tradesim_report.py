@@ -65,7 +65,8 @@ def main() -> None:
     nb = p["sim_h"] // 4
     var = d["variant"]
     how = f"choice made every {var[1]} h from the last {var[0]} h, at least {var[2]} trades, " + (
-        "most positive hours among sets with PF at least 1" if var[3] == "hourly" else "best PF")
+        "most positive hours among sets with PF at least 1" if var[3] == "hourly" else "best PF") + (
+        f", {var[4]} parallel lanes per TP step and side")
     labels = [when(t0 + b * 14400) for b in range(nb)]
     out = [f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
            f"<title>Trade simulation</title><style>{CSS}</style><h1>Trade simulation: all indications, staged, automatic minimum PF</h1>",
@@ -123,7 +124,7 @@ def main() -> None:
     combos, filters = d["combos"], d["filters"]
     rows = []
     for u, name in enumerate(units):
-        c = choice[u]                                             # one entry per hour
+        c = choice[:, u]                                          # [lane, hour]
         traded = c[c >= 0]
         common, floors, hold, flt = "–", [], "–", "–"
         if len(traded):
@@ -132,33 +133,70 @@ def main() -> None:
             x = combos[int(np.bincount(traded).argmax())]
             stage, win, floor = rules[x["rule"]]
             common = stage if stage == "base" else f"{stage} ≥{floor} last {'/'.join(map(str, win))}"
-            hold, flt = f"{x['hold']:g}×", filters[x["filter"]]
+            hold, flt = x["hold"], filters[x["filter"]]
         rows.append([name, d["rangeOfUnit"][u], *cell(bb[0][u].sum(axis=0))[:2], *cell(bb[1][u].sum(axis=0))[:2],
-                     *cell(bb[2][u].sum(axis=0)), *cell(bb[3][u].sum(axis=0))[1:2], f"{len(traded)} / {len(c)}",
+                     *cell(bb[2][u].sum(axis=0)), *cell(bb[3][u].sum(axis=0))[1:2], f"{int((c >= 0).any(axis=0).sum())} / {c.shape[1]}",
                      f"{np.median(floors):.2f}" if floors else "–", common, hold, flt])
     out.append(table(["Step and side", "Range", "Base trades", "Base PF", "Auto trades", "Auto PF", "Perf. trades",
                       "Perf. PF", "Perf. win", "Perf. net %", "PF with Block", "Hours traded", "Median floor",
-                      "Most chosen rule", "Hold", "Filter"], rows))
+                      "Most chosen rule", "Config variant", "Filter"], rows))
+
+    out.append("<h2>Config variants, all trades</h2><p>Each variant on its own without any selection. DCA results are "
+               "per unit of the first position, cost charged on the full filled volume. Trailing steps have no DCA "
+               "variant.</p>")
+    bv = {k: np.array(v) for k, v in d["byVariant"].items()}
+    out.append(table(["Step and side"] + [f"{k} {c}" for k in bv for c in ("trades", "PF", "win")],
+                     [[name] + [c for v in bv.values() for c in cell(v[u])[:3]] for u, name in enumerate(units)]
+                     + [["All"] + [c for v in bv.values() for c in cell(v.sum(axis=0))[:3]]]))
+
+    st = np.array(d["byStage"])                                   # [unit, rule, filter, 4]
+    low = [u for u, n in enumerate(units) if n.startswith("TP ") and int(n.split()[1]) <= 6]
+    sides = {side: [u for u in low if units[u].endswith(side)] for side in ("long", "short")}
+    out.append("<h2>Last-N types, pauses and stages</h2><p>Every filter and every stage rule on its own, over all config "
+               "variants, without any selection. <b>Pause N</b>: after the set's last 4 results lost in sum, wait for N "
+               "more results. <b>Next N</b>: only the next N results after the last 4 turned positive. <b>Exec End N</b>: "
+               "decided only when a block of N positions has closed, from that block. All read closed results only.</p>")
+    head = ["Filter (stage Base)"] + [f"{w} {c}" for w in ("All", "TP 1-6 long", "TP 1-6 short") for c in ("trades", "PF", "win")]
+    groups = (slice(None), sides["long"], sides["short"])
+    out.append(table(head, [[name] + [c for g in groups for c in cell(st[g, 0, f].sum(axis=0))[:3]]
+                            for f, name in enumerate(filters)]))
+    head = ["Stage rule (every signal)"] + head[1:]
+    names = [r[0] if r[0] == "base" else f"{r[0]} ≥{r[2]} last {'/'.join(map(str, r[1]))}" for r in rules]
+    out.append(table(head, [[name] + [c for g in groups for c in cell(st[g, r, 0].sum(axis=0))[:3]]
+                            for r, name in enumerate(names)]))
+    rows = []
+    for u, name in enumerate(units):
+        flat = st[u].reshape(-1, 4)
+        ok = np.flatnonzero(flat[:, 0] >= 200)
+        if not len(ok):
+            continue
+        best = ok[np.argmax([pf(flat[i]) for i in ok])]
+        rows.append([name, names[best // len(filters)], filters[best % len(filters)], *cell(flat[best])[:3]])
+    out.append("<h3>Best stage rule and filter per step (hindsight, at least 200 trades)</h3>"
+               + table(["Step and side", "Stage rule", "Filter", "Trades", "PF", "Win"], rows))
 
     out.append("<h2>Recalculation: how far back, how often, how many samples, which score</h2><p>Each row is the "
                "performing-only mode with a different selection. Picking the best row now is hindsight over these days; "
                "the main tables use the one named at the top, which was fixed on earlier days.</p>")
-    rows = [[f"{v['lookbackH']} h", f"{v['recalcH']} h", v["minTrades"], v["score"], f"{v['trades']:,}", f"{v['pf']:.2f}",
+    rows = [[f"{v['lookbackH']} h", f"{v['recalcH']} h", v["minTrades"], v["score"], v["lanes"], f"{v['trades']:,}", f"{v['pf']:.2f}",
              f"{v['pfBlock']:.2f}", f"{v['hoursUp']} / {v['hours']}"]
             for v in sorted(d["variants"], key=lambda v: -v["pf"])]
-    out.append(table(["Looks back", "Recalculates every", "Min. trades", "Score", "Trades", "PF", "PF with Block auto",
+    out.append(table(["Looks back", "Recalculates every", "Min. trades", "Score", "Lanes", "Trades", "PF", "PF with Block auto",
                       "Hours positive"], rows))
 
-    sig = {k: np.array(v) for k, v in d["signals"].items()}
-    ranked = sorted(sig, key=lambda k: -pf(sig[k][2]))
-    good = [k for k in ranked if sig[k][2][0] >= 200 and pf(sig[k][2]) >= 1.0]
+    sig = {k: np.array(v) for k, v in d["signals"].items()}        # [all | Main passed][side][n, gain, loss, wins]
+    both = lambda k, m: sig[k][m].sum(axis=0)
+    ranked = sorted(sig, key=lambda k: -(pf(both(k, 1)) if both(k, 1)[0] >= 200 else 0.0))
+    good = [k for k in ranked if both(k, 1)[0] >= 200 and pf(both(k, 1)) >= 1.0]
     out.append(f"<h2>Indications</h2><p>{len(good)} of {len(sig)} indication variants reached PF 1.0 with at least "
-               "200 trades in the performing-only mode (choice made every 4 h here). This ranking is by the traded days themselves, so it is "
-               "hindsight and overstates what the best ones will do next.</p>")
-    rows = [[k, *cell(sig[k][0])[:2], *cell(sig[k][2]), *cell(sig[k][3])[1:2]] for k in ranked]
-    out.append("<details><summary>Show all indications</summary>" + table(
-        ["Indication", "Base trades", "Base PF", "Perf. trades", "Perf. PF", "Perf. win", "Perf. net %", "PF with Block auto"],
-        rows) + "</details>")
+               "200 trades among the trades that passed stage Main (PF of the set's last 10 and 50 closed results at "
+               "least 1.0). This ranking is by the traded days themselves, so it is hindsight and overstates what the "
+               "best ones will do next.</p>")
+    rows = [[k, *cell(both(k, 0))[:2], *cell(both(k, 1)), *cell(sig[k][1][0])[1:2], *cell(sig[k][1][1])[1:2]]
+            for k in ranked]
+    head = ["Indication", "All trades", "All PF", "Main trades", "Main PF", "Main win", "Main net %", "Long PF", "Short PF"]
+    out.append(table(head, rows[:30]))
+    out.append("<details><summary>Show all indications</summary>" + table(head, rows) + "</details>")
     open(sys.argv[2], "w").write("".join(out))
     print(sys.argv[2])
 

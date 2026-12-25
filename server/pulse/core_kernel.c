@@ -107,18 +107,18 @@ void ck_lastn(int m, const long long *sg, const double *sx, const int *tie, cons
 /* Result counter for scripts/tradesim.py: every row is added to each (rule, filter) pair whose bit it
  * carries. out has shape [cells][nr][nf][6]: trades, gain, loss, wins, weighted gain, weighted loss. */
 void ck_agg(int n, const int *cell, const unsigned long long *rbits, const unsigned short *fbits,
-            const double *net, const double *w, int nr, int nf, double *out)
+            const double *net, const double *w, int nr, int nf, float *out)
 {
     for (int i = 0; i < n; i++) {
         if (cell[i] < 0)
             continue;
         double v = net[i], g = v > 0 ? v : 0.0, l = v < 0 ? -v : 0.0;
-        double *base = out + (size_t)cell[i] * nr * nf * 6;
+        float *base = out + (size_t)cell[i] * nr * nf * 6;
         for (unsigned long long rb = rbits[i]; rb; rb &= rb - 1) {
             int r = __builtin_ctzll(rb);
             for (unsigned fb = fbits[i]; fb; fb &= fb - 1) {
-                double *o = base + (size_t)(r * nf + __builtin_ctz(fb)) * 6;
-                o[0] += 1.0;
+                float *o = base + (size_t)(r * nf + __builtin_ctz(fb)) * 6;
+                o[0] += 1.0f;
                 o[1] += g;
                 o[2] += l;
                 o[3] += v > 0;
@@ -127,4 +127,63 @@ void ck_agg(int n, const int *cell, const unsigned long long *rbits, const unsig
             }
         }
     }
+}
+
+/* ck_run with averaging down (DCA): leg k (mult[k] x the first size) fills when price is dist[k] against
+ * the first entry. The target is tp from the average price, the stop is sl beyond the last leg.
+ * out_ret and out_size are per unit of the first position: summed leg returns and filled volume. */
+int ck_run_dca(const double *o, const double *h, const double *l, const double *c, int n,
+               const int *ev_i, const signed char *ev_d, int ne, double tp, double sl, int max_hold,
+               const double *dist, const double *mult, int nsteps,
+               int *out_ev, int *out_exit, double *out_ret, double *out_size)
+{
+    int k = 0, busy_until = -1;
+    for (int e = 0; e < ne; e++) {
+        int i = ev_i[e];
+        if (i < busy_until || i + 1 >= n)
+            continue;
+        int d = ev_d[e];
+        double entry = o[i + 1];
+        if (!(entry > 0))
+            continue;
+        double size = 1.0, units = 1.0 / entry, avg = entry;
+        double stop = entry * (1.0 - d * ((nsteps ? dist[nsteps - 1] : 0.0) + sl));
+        int leg = 0, exit_i = OPEN_END;
+        double px = entry;
+        for (int j = i + 1; j < n; j++) {
+            /* adds first: price has to pass them on the way to the stop */
+            while (leg < nsteps) {
+                double at = entry * (1.0 - d * dist[leg]);
+                if (!(d > 0 ? l[j] <= at : h[j] >= at))
+                    break;
+                size += mult[leg];
+                units += mult[leg] / at;
+                avg = size / units;
+                leg++;
+            }
+            if (d > 0 ? l[j] <= stop : h[j] >= stop) {
+                px = (d > 0 ? o[j] < stop : o[j] > stop) ? o[j] : stop;
+                exit_i = j;
+                break;
+            }
+            double target = avg * (1.0 + d * tp);
+            if (d > 0 ? h[j] >= target : l[j] <= target) {
+                px = target;
+                exit_i = j;
+                break;
+            }
+            if (j - i >= max_hold) {
+                px = c[j];
+                exit_i = j;
+                break;
+            }
+        }
+        out_ev[k] = e;
+        out_exit[k] = exit_i;
+        out_ret[k] = exit_i == OPEN_END ? 0.0 : d * (px * units - size);
+        out_size[k] = size;
+        k++;
+        busy_until = exit_i == OPEN_END ? n : exit_i;
+    }
+    return k;
 }

@@ -27,11 +27,11 @@ from walkforward import load, symbols_of  # noqa: E402
 
 STEPS = {"short": (1, 2, 3, 4, 6, 8), "medium": (9, 12, 16, 22), "long": (23, 28, 32)}
 TRAILS = {"short": ((5, 5), (8, 5)), "medium": ((12, 5), (12, 8), (16, 8)), "long": ((22, 8),)}
-RATIOS = (0.5, 1.0, 1.5)
-TFS = {"short": (1, 5, 15), "medium": (5, 15, 60), "long": (5, 15, 60), "core": (1, 5, 15)}
+RATIOS = (1.5, 3.0, 5.0)          # stop as a multiple of the target; a config variant of every step
+TFS = {"short": (1, 5, 15), "medium": (5, 15, 60), "long": (5, 15, 60), "core": (1, 5, 15), "engine": (1,)}
 UNITS = [f"TP {s}" for r in STEPS for s in STEPS[r]] + [f"Trail {a}-{g}" for r in TRAILS for a, g in TRAILS[r]]
 RANGE_OF_UNIT = [r for r in STEPS for _ in STEPS[r]] + [r for r in TRAILS for _ in TRAILS[r]]
-MAIN_N = ((5,), (10,), (10, 50))
+MAIN_N = ((5,), (10, 50))
 REAL_N = (10,)
 FLOORS = (1.0, 1.5, 3.0)
 RULES = [("base", None, None)] + [("main", n, f) for n in MAIN_N for f in FLOORS] + [
@@ -39,61 +39,98 @@ RULES = [("base", None, None)] + [("main", n, f) for n in MAIN_N for f in FLOORS
 # per set (one exit) on one symbol and side, from its own settled results
 FILTERS = ("every signal", "pause 60 min after a loss", "only after a loss", "only after a win",
            "Axis last 4 positive", "Axis prev 12 positive", "Axis continuation (2 wins)", "Axis pause after 2 losses",
-           "Axis pause after 3 losses")
+           "Axis pause after 3 losses",
+           "Pause 2 after a losing last 4", "Pause 4 after a losing last 4", "Next 4 after a last 4 turns positive",
+           "Next 8 after a last 4 turns positive", "Exec End: last full block of 4 positive",
+           "Exec End: last full block of 8 positive", "Last 8 and last 24 positive")
 PAUSE_S = 3600
-HOLDS = (0.25, 1.0)              # max hold as a multiple of the step's own time limit
+# the config variants of every step: (stop ratio, hold as a multiple of the step's own limit, averaging down)
+VARIANTS = [(r, h, False) for r in RATIOS for h in (0.25, 1.0)] + [(3.0, 1.0, True)]
+HOLDS = tuple(f"SL {r:g}x, hold {h:g}x" + (", DCA" if d else "") for r, h, d in VARIANTS)
+DCA_V = len(VARIANTS) - 1
+BASE_V = HOLDS.index("SL 3x, hold 1x")
+LEGACY = ("legacy:general", "legacy:indications")     # the engine's own two signal packs, 1-minute bars
 SIDES = ("long", "short")
 BASE_UNITS = [f"TP {s}" for r in STEPS for s in STEPS[r]] + [f"Trail {a}-{g}" for r in TRAILS for a, g in TRAILS[r]]
 UNITS = [f"{u} {side}" for u in BASE_UNITS for side in SIDES]
 RANGE_OF_UNIT = [r for r in STEPS for _ in STEPS[r] for _ in SIDES] + [r for r in TRAILS for _ in TRAILS[r] for _ in SIDES]
 BLOCK_S = 4 * 3600
+MAIN_STAGE = RULES.index(("main", (10, 50), 1.0))
 LOOKBACK_H = (24, 48, 120)            # hours of settled results a choice reads
 RECALC_H = (1, 4, 24)                 # how often the choice is made again
 MIN_N = (50, 500)                     # settled trades a combination needs to be chosen
 SCORES = ("pf", "hourly")             # best PF, or most positive hours among those with PF >= 1
-MAIN_VARIANT = (24, 1, 50, "hourly")
+LANES = (1, 3)                        # parallel lanes per TP step and side, each with a different filter
+MAIN_VARIANT = (24, 1, 50, "hourly", 1)
 _data: list = []
 
 
 def exits_of(rng: str) -> list:
-    """[(exit with its own hold limit, base unit number, hold number)]"""
-    if rng == "core":
+    """[(exit with its own stop and hold limit, base unit number, variant number)]"""
+    if rng in ("core", "engine"):
         rng = "short"
-    kinds = [core.Exit(s, r, 0.0) for s in STEPS[rng] for r in RATIOS]
-    kinds += [core.Exit(0, r, 0.0, arm_steps=a, give_steps=g) for a, g in TRAILS[rng] for r in RATIOS]
+    kinds = [(s, 0, 0) for s in STEPS[rng]] + [(0, a, g) for a, g in TRAILS[rng]]
     out = []
-    for ex in kinds:
-        unit = BASE_UNITS.index(f"Trail {ex.arm_steps}-{ex.give_steps}" if ex.arm_steps else f"TP {ex.step}")
-        full = ex.fracs(0.001, 0.005)[4]
-        for h, factor in enumerate(HOLDS):
-            out.append((replace(ex, hold=max(5, int(full * factor))), unit, h))
+    for step, arm, give in kinds:
+        unit = BASE_UNITS.index(f"Trail {arm}-{give}" if arm else f"TP {step}")
+        for v, (ratio, factor, dca) in enumerate(VARIANTS):
+            if dca and arm:
+                continue                                        # DCA has its own target, no trailing
+            ex = core.Exit(step, ratio, 0.0, arm_steps=arm, give_steps=give)
+            out.append((replace(ex, hold=max(5, int(ex.fracs(0.001, 0.005)[4] * factor))), unit, v))
     return out
 
 
-def _init(data_dir: str, syms: list, first: float, last: float) -> None:
+_events: list = []                     # per symbol: {pack: (bar time, direction)} of the engine's own packs
+
+
+def _init(data_dir: str, syms: list, first: float, last: float, events_dir: str = "") -> None:
     for sym in syms:
         b = load(data_dir, sym)
         _data.append(b[(b[:, 0] >= first) & (b[:, 0] < last)])
+        if events_dir:
+            z = np.load(os.path.join(events_dir, sym + ".npz"))
+            _events.append({k: (z["t"], z[k]) for k in ("general", "indications")})
 
 
-def positions(sig: str, tf: int, trend: bool, exits: list, cost: float, sl_min: float):
-    """Every virtual position: (exit, symbol, direction, entry time, settle time, net, mark net)."""
+def signals(sym: int, bars: np.ndarray, sg) -> tuple:
+    """core.signal_events, with the engine packs read from their precomputed per-bar directions."""
+    if not sg.sig.startswith("legacy:"):
+        return core.signal_events({}, bars, sg.sig, sg.tf, sg.trend)
+    t, d = _events[sym][sg.sig.split(":", 1)[1]]
+    ev = np.zeros(len(bars), np.int8)
+    at = np.searchsorted(bars[:, core.T], t)
+    ok = (at < len(bars)) & (bars[np.minimum(at, len(bars) - 1), core.T] == t)
+    ev[at[ok]] = d[ok]
+    series = core.Series(bars)
+    series.memo("sig:" + sg.sig, lambda: ev)
+    cache = {1: (series, np.arange(len(bars), dtype=np.int64))}
+    return core.signal_events(cache, bars, sg.sig, 1, sg.trend)
+
+
+def positions(sig: str, tf: int, trend: bool, exits: list, cost: float, sl_min: float, dca: list = None):
+    """Every virtual position: (exit, symbol, direction, entry time, settle time, net, mark net).
+    dca[i] True: exit i averages down; its results are per unit of the first position."""
     cols: list = []
     sg = core.Signal(sig, tf, trend)
     for sym, bars in enumerate(_data):
-        idx, dirs = core.signal_events({}, bars, sg.sig, sg.tf, sg.trend)
+        idx, dirs = signals(sym, bars, sg)
         if not len(idx):
             continue
         o, h, l, c = (np.ascontiguousarray(bars[:, k]) for k in (core.O, core.H, core.L, core.C))
         t = bars[:, core.T]
         for ei, ex in enumerate(exits):
-            ev, xi, ret, _why = core.run_exit(o, h, l, c, idx, dirs, ex, cost, sl_min)
+            if dca and dca[ei]:
+                ev, xi, ret, size = core.run_dca(o, h, l, c, idx, dirs, ex, cost, sl_min)
+            else:
+                ev, xi, ret, _why = core.run_exit(o, h, l, c, idx, dirs, ex, cost, sl_min)
+                size = 1.0
             done = xi >= 0
             entry = o[np.minimum(idx[ev] + 1, len(o) - 1)]
-            mark = np.where(done, ret, dirs[ev] * (c[-1] / entry - 1.0)) - cost
+            mark = np.where(done, ret, dirs[ev] * (c[-1] / entry - 1.0) * size) - cost * size
             cols.append((np.full(len(ev), ei), np.full(len(ev), sym), dirs[ev], t[idx[ev]] + 60.0,
                          np.where(done, t[np.maximum(xi, 0)] + 60.0, np.inf),
-                         np.where(done, ret - cost, np.nan), mark))
+                         np.where(done, ret - cost * size, np.nan), mark))
     return [np.concatenate([c[k] for c in cols]) for k in range(7)] if cols else None
 
 
@@ -122,8 +159,34 @@ def history(group: np.ndarray, tin: np.ndarray, tout: np.ndarray, net: np.ndarra
     def wins(k: int) -> np.ndarray:                               # wins among them, -1 while fewer than k
         return np.where(have >= k, cw[end] - cw[np.maximum(end - k, 0)], -1)
 
+    # last-N state after every settled result, inside its own set
+    k = np.arange(len(skey))
+    gfirst = np.searchsorted(skey, (skey // 100_000_000) * 100_000_000, "left")
+    w4 = cs[k + 1] - cs[np.maximum(k - 3, 0)]
+    full = k - gfirst >= 3
+    bad = full & (w4 <= 1e-12)
+    pos = full & (w4 > 1e-12)
+    turned = pos.copy()
+    turned[1:] &= ~(pos[:-1] & (k[1:] > gfirst[1:]))
+    lastbad = np.maximum.accumulate(np.where(bad, k, -1)) if len(k) else k
+    lastturn = np.maximum.accumulate(np.where(turned, k, -1)) if len(k) else k
+
+    def since(marks: np.ndarray) -> np.ndarray:                   # results settled after the mark, -1: none in set
+        at = marks[prev] if len(marks) else np.full(len(tin), -1)
+        return np.where(has & (at >= first), end - 1 - at, -1)
+
+    quiet = since(lastbad)                                        # results since the last losing last-4
+    after = since(lastturn)                                       # results since the last-4 turned positive
+
+    def exec_end(n: int) -> np.ndarray:                           # decided only when a block of n has executed
+        blocks = have // n
+        stop = first + blocks * n
+        return (blocks > 0) & (cs[stop] - cs[np.maximum(stop - n, 0)] > 1e-12)
+
     masks = (np.ones(len(tin), bool), ~(lost & (ago < PAUSE_S)), lost, won, total(4) > 1e-12, total(12) > 1e-12,
-             wins(2) == 2, wins(2) != 0, wins(3) != 0)
+             wins(2) == 2, wins(2) != 0, wins(3) != 0,
+             (quiet < 0) | (quiet >= 2), (quiet < 0) | (quiet >= 4), (after >= 0) & (after < 4),
+             (after >= 0) & (after < 8), exec_end(4), exec_end(8), (total(8) > 1e-12) & (total(24) > 1e-12))
     bits = np.zeros(len(tin), np.uint16)
     for i, m in enumerate(masks):
         bits |= m.astype(np.uint16) << np.uint16(i)
@@ -147,12 +210,11 @@ def rule_bits(gate, n: int) -> np.ndarray:
     return out
 
 
-def count(cells: int, cell: np.ndarray, rbits, fbits, net, w) -> np.ndarray:
-    out = np.zeros((cells, len(RULES), len(FILTERS), 6))
+def count(out: np.ndarray, cell: np.ndarray, rbits, fbits, net, w) -> None:
+    """Add every row into out[cell, rule, filter] (float32, in place)."""
     core.kernel().ck_agg(len(cell), np.ascontiguousarray(cell, np.int32), np.ascontiguousarray(rbits),
                          np.ascontiguousarray(fbits, np.uint16), np.ascontiguousarray(net, np.float64),
                          np.ascontiguousarray(w, np.float64), len(RULES), len(FILTERS), out)
-    return out
 
 
 def shapes(p: dict) -> tuple:
@@ -201,17 +263,19 @@ def job(args: tuple):
     groups, p, research = args
     s_shape, e_shape = shapes(p)
     nbin, nh = s_shape[2], e_shape[2]
-    settled, traded, per_signal = np.zeros(s_shape), np.zeros(e_shape), {}
+    settled, traded = np.zeros(s_shape, np.float32), np.zeros(e_shape, np.float32)
+    per_signal: dict = {}
+    mine = np.zeros(e_shape, np.float32)
     r_settled, r_traded = np.zeros((6, nbin, 6)), np.zeros((6, nh, 6))
     for rng, sig in groups:
-        mine = np.zeros(e_shape)
+        mine[:] = 0
         for tf in TFS[rng]:
             for trend in (False, True):
                 configs = research.get((sig, tf, trend))
                 if configs:
                     research_rows(sig, tf, trend, configs, p, r_settled, r_traded)
                 sets = exits_of(rng)
-                rows = positions(sig, tf, trend, [s[0] for s in sets], p["cost"], p["sl_min"])
+                rows = positions(sig, tf, trend, [s[0] for s in sets], p["cost"], p["sl_min"], [s[2] == DCA_V for s in sets])
                 if rows is None:
                     continue
                 ex, sym, dirs, tin, tout, net, mark = rows
@@ -219,21 +283,21 @@ def job(args: tuple):
                 side = (dirs < 0).astype(np.int64)
                 unit = np.array([s[1] for s in sets])[ex] * 2 + side
                 hold = np.array([s[2] for s in sets])[ex]
-                uh = unit * len(HOLDS) + hold
+                uh = unit * len(HOLDS) + hold                  # hold: the variant number
                 fbits, mult = history((ex * 1000 + sym.astype(np.int64)) * 2 + side, tin, tout, net)
                 rbits = rule_bits(core.LastN(tin, tout, net, ex * 2 + side), len(tin))
                 done = np.isfinite(tout) & (tout >= p["pre_start"])
                 b = ((np.where(done, tout, p["pre_start"]) - p["pre_start"]) // 3600).astype(np.int64)
-                settled += count(int(np.prod(s_shape[:3])), np.where(done & (b < nbin), uh * nbin + b, -1),
-                                 rbits, fbits, np.nan_to_num(net), mult).reshape(s_shape)
+                count(settled, np.where(done & (b < nbin), uh * nbin + b, -1), rbits, fbits, np.nan_to_num(net), mult)
                 sim = (tin >= p["sim_start"]) & (tin < p["end"])
                 h = ((np.where(sim, tin, p["sim_start"]) - p["sim_start"]) // 3600).astype(np.int64)
-                mine += count(int(np.prod(e_shape[:3])), np.where(sim, uh * nh + h, -1),
-                              rbits, fbits, mark, mult).reshape(e_shape)
+                count(mine, np.where(sim, uh * nh + h, -1), rbits, fbits, mark, mult)
         traded += mine
-        name = f"{sig.rsplit(':', 1)[0]} ({rng})"
-        four = mine.reshape(e_shape[:2] + (nh // 4, 4) + e_shape[3:]).sum(axis=3)
-        per_signal[name] = four.astype(np.float32)
+        name = f"{sig if rng == 'engine' else sig.rsplit(':', 1)[0]} ({rng})"
+        # [all trades | only what passed the Main stage (last 10 and 50)][side][n, gain, loss, wins]
+        total = mine.sum(axis=2, dtype=np.float64)
+        per_signal[name] = [[total[side::2, :, rule, 0, :4].sum(axis=(0, 1)).tolist() for side in (0, 1)]
+                            for rule in (0, MAIN_STAGE)]
     return settled, traded, per_signal, len(groups), r_settled, r_traded
 
 
@@ -256,28 +320,33 @@ class Choice:
         self.active = np.zeros(shape[:-1], np.int16)
         np.cumsum(settled[..., 0] > 0, axis=2, out=self.active[:, :, 1:], dtype=np.int16)
 
-    def __call__(self, lookback_h: int, recalc_h: int, min_n: int, score: str) -> tuple:
-        """[unit, hour] -> (hold, rule, filter) as one number; the PF it was chosen on; and whether
-        Block volume improved that PF. Only results settled before the hour are read."""
+    def __call__(self, lookback_h: int, recalc_h: int, min_n: int, score: str, lanes: int = 1) -> tuple:
+        """[unit, hour, lane] -> (variant, rule, filter) as one number; the PF it was chosen on; and
+        whether Block volume improved that PF. Only results settled before the hour are read. Every
+        further lane takes the best combination of a different set filter."""
         nh = self.p["sim_h"]
-        out = np.full((len(UNITS), nh), -1, np.int32)
-        seen, block = np.zeros((len(UNITS), nh)), np.zeros((len(UNITS), nh), bool)
+        out = np.full((len(UNITS), nh, lanes), -1, np.int32)
+        seen, block = np.zeros((len(UNITS), nh, lanes)), np.zeros((len(UNITS), nh, lanes), bool)
+        nf = len(FILTERS)
+        u = np.arange(len(UNITS))
         for hour in range(0, nh, recalc_h):
             now = self.p["pre_h"] + hour
             lo = max(0, now - lookback_h)
-            past = self.cum[:, :, now] - self.cum[:, :, lo]               # [unit, hold, rule, filter, 6]
+            past = self.cum[:, :, now] - self.cum[:, :, lo]               # [unit, variant, rule, filter, 6]
             flat = pf_arr(past[..., 1], past[..., 2])
             value = flat
             if score == "hourly":
                 share = (self.up[:, :, now] - self.up[:, :, lo]) / np.maximum(self.active[:, :, now]
                                                                             - self.active[:, :, lo], 1)
                 value = np.where(flat >= 1.0, 100.0 + share * 100.0 + np.minimum(flat, 99.0) / 1000.0, flat)
-            value = np.where(past[..., 0] >= min_n, value, -1.0).reshape(len(UNITS), -1)
-            best = value.argmax(axis=1)
-            u = np.arange(len(UNITS))
-            found = value[u, best] >= 0
-            raised = pf_arr(past[..., 4], past[..., 5]).reshape(len(UNITS), -1)[u, best]
-            chosen_pf = flat.reshape(len(UNITS), -1)[u, best]
+            value = np.where(past[..., 0] >= min_n, value, -1.0).reshape(len(UNITS), -1, nf)
+            row = value.argmax(axis=1)                                    # best (variant, rule) per filter
+            top = np.take_along_axis(value, row[:, None, :], axis=1)[:, 0]
+            order = np.argsort(-top, axis=1, kind="stable")[:, :lanes]
+            best = np.take_along_axis(row, order, axis=1) * nf + order
+            found = np.take_along_axis(top, order, axis=1) >= 0
+            raised = pf_arr(past[..., 4], past[..., 5]).reshape(len(UNITS), -1)[u[:, None], best]
+            chosen_pf = flat.reshape(len(UNITS), -1)[u[:, None], best]
             out[:, hour:hour + recalc_h] = np.where(found, best, -1)[:, None]
             seen[:, hour:hour + recalc_h] = np.where(found, chosen_pf, 0.0)[:, None]
             block[:, hour:hour + recalc_h] = (raised > chosen_pf)[:, None]
@@ -286,15 +355,19 @@ class Choice:
 
 def pick(traded: np.ndarray, choice: np.ndarray, seen: np.ndarray, performing: bool,
          block: np.ndarray = None) -> np.ndarray:
-    """traded: [unit, hold, hour, rule, filter, 6] -> [unit, hour, (n, gain, loss, wins)] of the chosen
-    sets; where `block` is set the Block volume applies."""
-    units, _h, hours = traded.shape[:3]
-    flat = np.moveaxis(traded, 1, 2).reshape(units, hours, -1, 6)         # (hold, rule, filter)
-    take = (choice >= 0) & ((seen >= 1.0) if performing else True)
-    got = np.take_along_axis(flat, np.maximum(choice, 0)[:, :, None, None], axis=2)[:, :, 0] * take[:, :, None]
-    out = got[..., [0, 1, 2, 3]].astype(np.float64)
-    if block is not None:
-        out[..., 1:3] = np.where(block[:, :, None], got[..., [4, 5]], got[..., [1, 2]])
+    """traded: [unit, variant, hour, rule, filter, 6] -> [unit, hour, (n, gain, loss, wins)] of the chosen
+    lanes; where `block` is set the Block volume applies."""
+    units, _v, hours = traded.shape[:3]
+    flat = np.moveaxis(traded, 1, 2).reshape(units, hours, -1, 6)         # (variant, rule, filter)
+    out = np.zeros((units, hours, 4))
+    for lane in range(choice.shape[2]):
+        ch = choice[:, :, lane]
+        take = (ch >= 0) & ((seen[:, :, lane] >= 1.0) if performing else True)
+        got = np.take_along_axis(flat, np.maximum(ch, 0)[:, :, None, None], axis=2)[:, :, 0] * take[:, :, None]
+        one = got[..., [0, 1, 2, 3]].astype(np.float64)
+        if block is not None:
+            one[..., 1:3] = np.where(block[:, :, lane, None], got[..., [4, 5]], got[..., [1, 2]])
+        out += one
     return out
 
 
@@ -320,6 +393,7 @@ def main() -> None:
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--out", default="sim.json")
     ap.add_argument("--end-offset-days", type=float, default=0, help="stop this long before the data ends")
+    ap.add_argument("--engine-events", default="", help="scripts/engine_events.py output: general and indications packs")
     ap.add_argument("--research", help="research_short.py result: its short-TP set is traded as its own mode")
     ap.add_argument("--variant", help="lookbackH,recalcH,minN,score of the main tables")
     a = ap.parse_args()
@@ -332,7 +406,7 @@ def main() -> None:
     variant = MAIN_VARIANT
     if a.variant:
         x = a.variant.split(",")
-        variant = (int(x[0]), int(x[1]), int(x[2]), x[3])
+        variant = (int(x[0]), int(x[1]), int(x[2]), x[3], int(x[4]) if len(x) > 4 else 1)
     research: dict = {}
     if a.research:
         for c in json.load(open(a.research))["configs"]:
@@ -340,6 +414,10 @@ def main() -> None:
     first = p["pre_start"] - a.warmup_days * 86400
     base_sigs = [n for n in core.SIGNALS if ":" not in n]
     groups = [(r, s) for r in STEPS for s in ranges.signals_of(r)] + [("core", s) for s in base_sigs]
+    if a.engine_events:
+        for s_ in LEGACY:
+            core.SIGNALS[s_] = ("engine", None)
+        groups += [("engine", s_) for s_ in LEGACY]
     parts = 24
     chunks = [(groups[i::parts], p, research) for i in range(parts)]
     s_shape, e_shape = shapes(p)
@@ -348,7 +426,7 @@ def main() -> None:
     started = time.time()
     core.kernel()
     done = 0
-    with Pool(a.jobs, _init, (a.data, syms, first, p["end"])) as pool:
+    with Pool(a.jobs, _init, (a.data, syms, first, p["end"], a.engine_events)) as pool:
         for sv, ev, sig, n, rs, rt in pool.imap_unordered(job, chunks):
             settled += sv
             traded += ev
@@ -361,9 +439,9 @@ def main() -> None:
     nh, nb = p["sim_h"], p["sim_h"] // 4
     chooser = Choice(settled, p)
     choice, seen, block = chooser(*variant)
-    base = np.full_like(choice, HOLDS.index(1.0) * len(RULES) * len(FILTERS))
+    base = np.full((len(UNITS), nh, 1), BASE_V * len(RULES) * len(FILTERS), np.int32)
     no = np.zeros_like(block)
-    specs = {"Base (all trades)": (base, seen, False, no),
+    specs = {"Base (all trades)": (base, seen[:, :, :1], False, no[:, :, :1]),
              "Auto PF": (choice, seen, False, no),
              "Performing only": (choice, seen, True, no),
              "Performing only + Block auto": (choice, seen, True, block),
@@ -375,13 +453,11 @@ def main() -> None:
         hourly_units[name] = got
         by_block.append(four4(got))
         by_hour.append(got.sum(axis=0))
-    # per indication the choice is made every 4 h at most: its results are kept by 4 h block only
-    ch4, sn4, blk4 = chooser(variant[0], max(4, variant[1]), variant[2], variant[3])
-    starts = np.arange(0, nh, 4)
-    by4 = [(base, seen, False, no), (ch4, sn4, False, no), (ch4, sn4, True, no), (ch4, sn4, True, blk4),
-           (ch4, sn4, True, ~no)]
-    signals = {name: [pick(arr, ch[:, starts], sn[:, starts], perf, blk[:, starts]).sum(axis=(0, 1)).tolist()
-                      for ch, sn, perf, blk in by4] for name, arr in per_signal.items()}
+    signals_out = per_signal
+    # every config variant on its own, all trades (no selection)
+    by_variant = {name: traded[:, h, :, 0, 0][..., [0, 1, 2, 3]].sum(axis=1).tolist() for h, name in enumerate(HOLDS)}
+    # every stage rule and every last-N filter on its own: [unit, rule, filter, (n, gain, loss, wins)], all variants
+    by_stage = traded[..., [0, 1, 2, 3]].sum(axis=(1, 2), dtype=np.float64)
     res_modes = {}
     if research:
         gate = research_gate(r_settled, p, variant[0], variant[1])
@@ -395,24 +471,25 @@ def main() -> None:
         for every in RECALC_H:
             for mn in MIN_N:
                 for score in SCORES:
-                    ch, sn, blk = chooser(look, every, mn, score)
-                    got = pick(traded, ch, sn, True)
-                    tot, hours = got.sum(axis=(0, 1)), got.sum(axis=0)
-                    raised = pick(traded, ch, sn, True, blk).sum(axis=(0, 1))
-                    variants.append({"lookbackH": look, "recalcH": every, "minTrades": mn, "score": score,
-                                     "trades": int(tot[0]), "pf": float(round(core.pf_of(tot[1], tot[2]), 3)),
-                                     "pfBlock": float(round(core.pf_of(raised[1], raised[2]), 3)),
-                                     "hoursUp": int((hours[:, 1] > hours[:, 2]).sum()),
-                                     "hours": int((hours[:, 0] > 0).sum())})
+                    for lanes in LANES:
+                        ch, sn, blk = chooser(look, every, mn, score, lanes)
+                        got = pick(traded, ch, sn, True)
+                        tot, hours = got.sum(axis=(0, 1)), got.sum(axis=0)
+                        raised = pick(traded, ch, sn, True, blk).sum(axis=(0, 1))
+                        variants.append({"lookbackH": look, "recalcH": every, "minTrades": mn, "score": score, "lanes": lanes,
+                                         "trades": int(tot[0]), "pf": float(round(core.pf_of(tot[1], tot[2]), 3)),
+                                         "pfBlock": float(round(core.pf_of(raised[1], raised[2]), 3)),
+                                         "hoursUp": int((hours[:, 1] > hours[:, 2]).sum()),
+                                         "hours": int((hours[:, 0] > 0).sum())})
     combos = [{"hold": HOLDS[h], "rule": r, "filter": f} for h in range(len(HOLDS)) for r in range(len(RULES))
               for f in range(len(FILTERS))]
-    chosen = np.where((choice >= 0) & (seen >= 1.0), choice, -1)
+    chosen = np.where((choice >= 0) & (seen >= 1.0), choice, -1).transpose(2, 0, 1)   # [lane, unit, hour]
     with open(a.out, "w") as f:
         json.dump({"params": p, "symbols": len(syms), "indications": len(groups), "costPct": a.cost,
                    "slMinPct": a.sl_min, "modes": list(specs), "units": UNITS, "rangeOfUnit": RANGE_OF_UNIT,
                    "rules": RULES, "filters": FILTERS, "holds": HOLDS, "combos": combos, "choice": chosen.tolist(),
-                   "byBlock": np.array(by_block).tolist(), "byHour": np.array(by_hour).tolist(), "signals": signals,
-                   "research": res_modes, "variant": list(variant),
+                   "byBlock": np.array(by_block).tolist(), "byHour": np.array(by_hour).tolist(), "signals": signals_out,
+                   "research": res_modes, "variant": list(variant), "byVariant": by_variant, "byStage": by_stage.tolist(),
                    "variants": variants, "runtimeS": round(time.time() - started)}, f)
     print(f"done in {time.time() - started:.0f}s, variant {variant}")
     for name, h in list(zip(specs, by_hour)) + [(k, np.array(v).sum(axis=0)) for k, v in res_modes.items()]:

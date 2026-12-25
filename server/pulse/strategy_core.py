@@ -68,13 +68,16 @@ def kernel() -> ctypes.CDLL:
                                ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int,
                                i32, i32, d, i8]
         i64 = np.ctypeslib.ndpointer(np.int64, flags="C_CONTIGUOUS")
+        lib.ck_run_dca.restype = ctypes.c_int
+        lib.ck_run_dca.argtypes = [d, d, d, d, ctypes.c_int, i32, i8, ctypes.c_int, ctypes.c_double, ctypes.c_double,
+                                   ctypes.c_int, d, d, ctypes.c_int, i32, i32, d, d]
         lib.ck_lastn.restype = None
         lib.ck_lastn.argtypes = [ctypes.c_int, i64, d, i32, d, d, ctypes.c_int, i64, d, ctypes.c_int, i32, d]
         u64 = np.ctypeslib.ndpointer(np.uint64, flags="C_CONTIGUOUS")
         u16 = np.ctypeslib.ndpointer(np.uint16, flags="C_CONTIGUOUS")
         lib.ck_agg.restype = None
         lib.ck_agg.argtypes = [ctypes.c_int, i32, u64, u16, d, d, ctypes.c_int, ctypes.c_int,
-                               np.ctypeslib.ndpointer(np.float64, flags="C_CONTIGUOUS,WRITEABLE")]
+                               np.ctypeslib.ndpointer(np.float32, flags="C_CONTIGUOUS,WRITEABLE")]
         lib.ck_ema.restype = None
         lib.ck_ema.argtypes = [d, ctypes.c_int, ctypes.c_double, d]
         _lib = lib
@@ -414,6 +417,40 @@ SIGNALS.update({
     "connors": ("fade", sig_connors),
 })
 
+# ── short-horizon indications (lowest TP steps) ──
+
+def sig_ibs(s: Series, lo: float) -> np.ndarray:
+    """Internal bar strength fade: a close at one end of an outsized bar."""
+    rng = s.h - s.l
+    wide = rng > s.atr(14)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        pos = np.where(rng > 0, (s.c - s.l) / rng, 0.5)
+    return _onset(_ev(wide & (pos < lo), wide & (pos > 1 - lo)))
+
+
+def sig_pullback(s: Series, fast: int, slow: int) -> np.ndarray:
+    """Trend pullback: the bar dips through the fast EMA and closes back on the trend side."""
+    f, sl = s.ema(fast), s.ema(slow)
+    out = _onset(_ev((f > sl) & (s.l < f) & (s.c > f), (f < sl) & (s.h > f) & (s.c < f)))
+    out[:slow] = 0
+    return out
+
+
+SIGNALS.update({
+    "rsi3-15": ("fade", lambda s: _onset(_ev(s.rsi(3) < 15, s.rsi(3) > 85))),
+    "bbx-1.5": ("fade", lambda s: sig_bbx(s, 1.5)),
+    "z-20-2": ("fade", lambda s: sig_zscore(s, 20, 2.0)),
+    "vwapd-1": ("fade", lambda s: sig_vwapd(s, 1.0)),
+    "streak-3": ("fade", lambda s: sig_streak(s, 3)),
+    "ibs-10": ("fade", lambda s: sig_ibs(s, 0.1)),
+    "sweep-8": ("fade", lambda s: sig_sweep(s, 8)),
+    "ema-3-8": ("follow", lambda s: sig_emax(s, 3, 8)),
+    "break-atr-1": ("follow", lambda s: sig_brk(s, 1.0)),
+    "pull-9-21": ("follow", lambda s: sig_pullback(s, 9, 21)),
+    "pull-21-55": ("follow", lambda s: sig_pullback(s, 21, 55)),
+    "donch-10": ("follow", lambda s: sig_donch(s, 10)),
+})
+
 
 def signal_events(cache: Dict[int, Tuple[Series, np.ndarray]], bars: np.ndarray, sig: str, tf: int,
                   trend: bool) -> Tuple[np.ndarray, np.ndarray]:
@@ -510,6 +547,31 @@ def run_exit(bars_o: np.ndarray, bars_h: np.ndarray, bars_l: np.ndarray, bars_c:
     ev, xi, ret, why = (np.concatenate([p[k] for p in parts]) for k in range(4))
     order = np.argsort(ev, kind="stable")
     return ev[order].astype(np.int32), xi[order], ret[order], why[order]
+
+
+DCA_DIST = (0.005, 0.01, 0.015, 0.02)     # dca_engine.DEFAULT_DIST / DEFAULT_MULT
+DCA_MULT = (1.5, 2.0, 2.3, 2.5)
+
+
+def run_dca(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, idx: np.ndarray, dirs: np.ndarray, ex: Exit,
+            cost: float, sl_min: float):
+    """run_exit with averaging down. Long and short apart. Returns (event_no, exit_idx, gross_ret, size),
+    both per unit of the first position."""
+    tp, sl, _arm, _give, hold = ex.fracs(cost, sl_min)
+    dist, mult = np.array(DCA_DIST), np.array(DCA_MULT)
+    parts = [(np.zeros(0, np.int32), np.zeros(0, np.int32), np.zeros(0), np.zeros(0))]
+    for side in (np.flatnonzero(dirs > 0), np.flatnonzero(dirs < 0)):
+        ne = len(side)
+        if not ne:
+            continue
+        ev, xi = np.empty(ne, np.int32), np.empty(ne, np.int32)
+        ret, size = np.empty(ne), np.empty(ne)
+        k = kernel().ck_run_dca(o, h, l, c, len(c), np.ascontiguousarray(idx[side]), np.ascontiguousarray(dirs[side]),
+                                ne, tp, sl, hold, dist, mult, len(dist), ev, xi, ret, size)
+        parts.append((side[ev[:k]], xi[:k], ret[:k], size[:k]))
+    ev, xi, ret, size = (np.concatenate([p[i] for p in parts]) for i in range(4))
+    order = np.argsort(ev, kind="stable")
+    return ev[order].astype(np.int32), xi[order], ret[order], size[order]
 
 
 # ── lanes and evaluation ──────────────────────────────────────────────────────
