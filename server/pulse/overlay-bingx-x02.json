@@ -47,7 +47,7 @@
   "posCountsVolumeRatio": 0.05,
   "rearrange": true,
   "rearrangeGap": 0.22,
-  "positionCostPct": 0.15,
+  "positionCostPct": 0.1,
   "pfWindow": 15,
   "slMinPct": 0.2,
   "slMaxPct": 1.2,

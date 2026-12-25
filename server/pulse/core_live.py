@@ -48,7 +48,7 @@ class CoreConfig:
         ov = ov or {}
         self.enabled = bool(ov.get("coreEnabled", False))
         self.only = bool(ov.get("coreOnly", True))                 # legacy entry paths off while the core runs
-        self.cost = _num(ov, "positionCostPct", 0.15, 0.01, 1.0) / 100.0
+        self.cost = _num(ov, "positionCostPct", 0.1, 0.01, 1.0) / 100.0
         self.sl_min = _num(ov, "coreSlMinPct", 0.5, 0.1, 5.0) / 100.0
         self.tfs = [t for t in _nums(ov.get("coreTfs"), core.TIMEFRAMES, int) if t in core.TIMEFRAMES] or list(core.TIMEFRAMES)
         sigs = ov.get("coreSignals") or []

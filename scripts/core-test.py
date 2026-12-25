@@ -10,6 +10,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server", "pulse"))
 import strategy_core as core  # noqa: E402
+import signal_ranges  # noqa: E402,F401  (registers the ranged signals)
 from core_live import CoreConfig, CoreEngine  # noqa: E402
 
 FAILS = []

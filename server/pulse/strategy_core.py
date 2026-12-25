@@ -67,6 +67,9 @@ def kernel() -> ctypes.CDLL:
         lib.ck_run.argtypes = [d, d, d, d, ctypes.c_int, i32, i8, ctypes.c_int,
                                ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int,
                                i32, i32, d, i8]
+        i64 = np.ctypeslib.ndpointer(np.int64, flags="C_CONTIGUOUS")
+        lib.ck_lastn.restype = None
+        lib.ck_lastn.argtypes = [ctypes.c_int, i64, d, i32, d, d, ctypes.c_int, i64, d, ctypes.c_int, i32, d]
         lib.ck_ema.restype = None
         lib.ck_ema.argtypes = [d, ctypes.c_int, ctypes.c_double, d]
         _lib = lib
@@ -694,6 +697,60 @@ def progress_gate(tb: Dict[str, np.ndarray], prog: Progress, rows: Optional[np.n
             ok &= (end - first >= n) & (pf >= prog.min_pf)
             score = np.minimum(score, pf)
     return ok, score
+
+
+# ── staged evaluation: Base -> Main -> Real ───────────────────────────────────
+
+class LastN:
+    """Last-N profit factors over one table of positions. The rows are sorted once (by group and
+    settle time, and by group and entry time); every gate variant then costs one linear pass."""
+
+    def __init__(self, tin: np.ndarray, tout: np.ndarray, net: np.ndarray, group: np.ndarray):
+        g = np.ascontiguousarray(group, dtype=np.int64)
+        done = np.flatnonzero(np.isfinite(tout))
+        self.src = done[np.lexsort((tout[done], g[done]))]
+        self.sg, self.sx, self.r = g[self.src], np.ascontiguousarray(tout[self.src]), net[self.src]
+        self.seq = np.lexsort((tin, g))
+        self.qg, self.qx = g[self.seq], np.ascontiguousarray(tin[self.seq], dtype=np.float64)
+
+    def pf(self, source: Optional[np.ndarray], windows: Sequence[int]) -> np.ndarray:
+        """For every row: the weakest PF over the last-N results of its group that had settled when
+        the row was entered, from the `source` rows only (None = all). -1 while a window is not full."""
+        out = np.full(len(self.qx), 99.0)
+        if not len(out):
+            return out
+        sg, sx, r = self.sg, self.sx, self.r
+        if source is not None:
+            use = source[self.src]
+            sg, sx, r = sg[use], sx[use], r[use]
+        m = len(sg)
+        new = np.ones(m, bool)
+        new[1:] = (sg[1:] != sg[:-1]) | (sx[1:] != sx[:-1])
+        tie = np.maximum.accumulate(np.where(new, np.arange(m), 0)).astype(np.int32)
+        cg = np.concatenate([[0.0], np.cumsum(np.maximum(r, 0.0))])
+        cl = np.concatenate([[0.0], np.cumsum(np.maximum(-r, 0.0))])
+        win = np.ascontiguousarray(windows, dtype=np.int32)
+        got = np.empty_like(out)
+        kernel().ck_lastn(m, np.ascontiguousarray(sg), np.ascontiguousarray(sx), np.ascontiguousarray(tie), cg, cl,
+                          len(out), self.qg, self.qx, len(win), win, got)
+        out[self.seq] = got
+        return out
+
+
+def last_n_pf(tin: np.ndarray, tout: np.ndarray, net: np.ndarray, group: np.ndarray, source: np.ndarray,
+              windows: Sequence[int]) -> np.ndarray:
+    return LastN(tin, tout, net, group).pf(source, windows)
+
+
+def stages(tin: np.ndarray, tout: np.ndarray, net: np.ndarray, group: np.ndarray, floor: float,
+           main_n: Sequence[int], real_n: Sequence[int]) -> Tuple[np.ndarray, np.ndarray]:
+    """(main, real) admission per row. Main: the set's last-N Base results clear the floor.
+    Real: in addition, its last-N MAIN results do. Each stage counts only entries made after
+    admission, so a stage PF is never the sample the set was admitted on."""
+    ln = LastN(tin, tout, net, group)
+    main = ln.pf(None, main_n) >= floor
+    real = main & (ln.pf(main, real_n) >= floor)
+    return main, real
 
 
 # ── Block: independent relations, each its own stack on one shared parent ─────
