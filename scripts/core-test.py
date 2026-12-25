@@ -93,6 +93,12 @@ with tempfile.TemporaryDirectory() as td:
     check("stale-bar-no-signal", not eng.signals_now(bars[4399, 0] + 3600))
     eng.ingest("T-USDT", bars[4400:4401], now=bars[4400, 0] + 10)
     check("open-bar-ignored", eng.last_t("T-USDT") == bars[4399, 0])
+    gap = CoreEngine(os.path.join(tempfile.mkdtemp(), "s.json"))
+    gap.load({"coreEnabled": True})
+    gap.ingest("G-USDT", np.concatenate([bars[:1000], bars[1440:2440]]), now=bars[2440, 0])
+    check("history-hole-not-bridged", gap.depth("G-USDT") == 1000 and gap.bars["G-USDT"][0, 0] == bars[1440, 0])
+    gap.ingest("G-USDT", bars[900:1500], now=bars[2440, 0])
+    check("history-hole-refilled", gap.depth("G-USDT") == 1540)
     lanes = eng.requalify(now=bars[4399, 0] + 60)
     snap = eng.snapshot()
     check("requalify-runs", snap["totalLanes"] == len(core.signal_grid()) * len(CoreConfig().exits()) and snap["settled"] > 0,

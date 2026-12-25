@@ -4014,9 +4014,10 @@ class Pulse:
         want = self.core.cfg.history_min
         now_ms = int(time.time() // 60) * 60_000
         # fixed page ends, so all pages of several symbols can be fetched side by side
+        page = 1000  # the most one request returns (VST caps at 1000; a larger step would leave holes)
         reqs = [("/openApi/swap/v3/quote/klines",
-                 {"symbol": sym, "interval": "1m", "limit": "1440", "endTime": str(now_ms - k * 1440 * 60_000)})
-                for sym in symbols for k in range(want // 1440 + 1)]
+                 {"symbol": sym, "interval": "1m", "limit": str(page), "endTime": str(now_ms - k * page * 60_000)})
+                for sym in symbols for k in range(want // page + 1)]
         rows: Dict[str, List[Tuple[float, ...]]] = {}
         failed: set = set()
         for i in range(0, len(reqs), 8):
@@ -4061,7 +4062,7 @@ class Pulse:
                     last_minute = minute
                     have = [s for s in symbols if self.core.depth(s) > 0]
                     behind = minute * 60 - min([self.core.last_t(s) for s in have] or [minute * 60])
-                    self._core_fetch(have, max(3, min(1440, int(behind // 60) + 2)))
+                    self._core_fetch(have, max(3, min(1000, int(behind // 60) + 2)))
                     # window lanes first: they own the seats, progressive 1m lanes fill the rest
                     for batch in (self.core.signals_now, lambda: self.core.fast_now(on_step=lambda: time.sleep(0))):
                         for sig in batch():

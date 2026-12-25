@@ -18,6 +18,7 @@ import numpy as np
 import strategy_core as core
 
 DAY_MIN = 1440
+MAX_GAP_S = 900  # a longer silence than this is a hole in the history, not a quiet market
 
 
 def _nums(raw: Any, fallback: Sequence[float], cast: Callable = float) -> List:
@@ -185,6 +186,11 @@ class CoreEngine:
             merged = merged[order]
             keep = np.append(merged[1:, core.T] != merged[:-1, core.T], True)
             merged = merged[keep][-self.cfg.history_min:]
+            # never compute across a hole: keep the unbroken run up to now, so a gap shows up
+            # as missing depth (and is fetched again) instead of as wrong indicators and fills
+            holes = np.flatnonzero(np.diff(merged[:, core.T]) > MAX_GAP_S)
+            if len(holes):
+                merged = merged[holes[-1] + 1:]
             added = len(merged) - (0 if old is None else len(old))
             self.bars[symbol] = np.ascontiguousarray(merged)
         return added
