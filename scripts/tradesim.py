@@ -116,6 +116,8 @@ def positions(sig: str, tf: int, trend: bool, exits: list, cost: float, sl_min: 
     cols: list = []
     sg = core.Signal(sig, tf, trend)
     for sym, bars in enumerate(_data):
+        if len(bars) < 500:                                       # not listed (long enough) in this span
+            continue
         idx, dirs = signals(sym, bars, sg)
         if not len(idx):
             continue

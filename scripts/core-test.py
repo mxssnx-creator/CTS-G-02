@@ -8,6 +8,7 @@ import tempfile
 
 import numpy as np
 
+os.environ["PULSE_ALL_SIGNALS"] = "1"   # the tests cover every indication, removed ones too
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server", "pulse"))
 import strategy_core as core  # noqa: E402
 import signal_ranges  # noqa: E402,F401  (registers the ranged signals)
