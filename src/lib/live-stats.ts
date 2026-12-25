@@ -50,6 +50,7 @@ export type LiveClosed = {
 };
 
 export type LiveStats = {
+  core?: import("./core-model").CoreStats;
   running: boolean;
   mode: string;
   connection: string;

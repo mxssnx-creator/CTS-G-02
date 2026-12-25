@@ -1,3 +1,4 @@
+import { CORE_DEFAULTS, type CoreOverlay } from "./core-model";
 export const PULSE_SYMBOLS = [
   "SOL-USDT",
   "XRP-USDT",
@@ -95,7 +96,7 @@ export function trailGiveFromArm(arm: number, factor = 1 / 3, gmin = 0.1, gmax =
   return Math.round(Math.min(gmax, Math.max(gmin, g)) * 100) / 100;
 }
 
-export type PulseOverlay = {
+export type PulseOverlay = CoreOverlay & {
   targetNotional: number;
   volumeFactor: number;
   leverage: number;
@@ -238,6 +239,7 @@ export type PulseOverlay = {
 };
 
 export const DEFAULT_OVERLAY: PulseOverlay = {
+  ...CORE_DEFAULTS,
   targetNotional: 2.15,
   volumeFactor: 1,
   leverage: 150,

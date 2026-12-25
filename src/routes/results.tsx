@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ArrowDownRight, ArrowUpRight } from "lucide-react";
 import { DeskShell } from "@/components/desk-shell";
 import { useConnection } from "@/components/connection-provider";
+import { CoreStatsPanel } from "@/components/core-lanes";
 import { fetchLiveStats, pickView, type LiveStats } from "@/lib/live-stats";
 import { derive } from "@/lib/derive-stats";
 import { buildOverview, formatDuration } from "@/lib/analytics";
@@ -89,6 +90,12 @@ function ResultsPage() {
       <ExitResults stats={stats} />
       <BlockResults stats={stats} />
       <DcaResults stats={stats} />
+
+      {stats?.core?.enabled ? (
+        <Card title="Indication lanes · live evaluation">
+          <CoreStatsPanel core={stats.core} />
+        </Card>
+      ) : null}
 
       <section className="grid gap-3 lg:grid-cols-2">
         <Card title="Equity curve">
