@@ -71,7 +71,7 @@ def main() -> None:
     out = [f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
            f"<title>Trade simulation</title><style>{CSS}</style><h1>Trade simulation: all indications, staged, automatic minimum PF</h1>",
            f"<p><b>Selection: {how}.</b></p><p>{d['symbols']} symbols, 1-minute bars. {p['pre_h'] // 24} days of prehistory, then "
-           f"{nb // 6} days traded: {when(t0)} to {when(p['end'])} UTC. {d['indications']} indication variants, "
+           f"{p['sim_h'] // 24} days traded: {when(t0)} to {when(p['end'])} UTC. {d['indications']} indication variants, "
            f"each on three timeframes, with and without trend filter. Position cost {d['costPct']}% per round trip.</p>",
            "<p>These are <b>virtual positions of equal size</b>: every set trades every symbol at once, with no "
            "account, margin, order-book or slippage limit. An account cannot take this many positions. "
@@ -90,8 +90,10 @@ def main() -> None:
                      f"{int((blk[:, 1] > blk[:, 2]).sum())} / {len(blk)}"])
     out.append(table(["Mode", "Trades", "PF", "Win", "Net %", "Hours positive", "4h blocks positive"], rows))
 
+    out.append("<p><b>Gate</b> modes: no selection at all, every config variant of every set, only behind that one "
+               "last-N rule. The rules were picked by scripts/lastn_study.py on days before the traded ones.</p>")
     out.append("<h2>Every 4 hours</h2><p>Bars show PF; blue at or above 1, red below. Scale is capped at 2.</p>")
-    for m in (2, 3, 0):
+    for m in (2, 3, *range(5, len(modes)), 0):
         blk = bb[m].sum(axis=0)
         out.append(f"<h3>{html.escape(modes[m])}</h3>" + chart([pf(a) if a[0] > 0 else None for a in blk], labels, modes[m]))
     head = ["4h from (UTC)"] + [f"{n} {c}" for n in ("Base", "Auto", "Performing", "Perf.+Block auto") for c in ("trades", "PF", "win", "net %")]
@@ -111,6 +113,14 @@ def main() -> None:
         rows = [[labels[b]] + [c for v in res.values() for c in cell(v[:, b * 4:b * 4 + 4].sum(axis=(0, 1)))[:2]]
                 for b in range(nb)]
         out.append(table(["4h from (UTC)", "All trades", "All PF", "Performing trades", "Performing PF"], rows))
+
+    days = len(bh[0]) // 24
+    if days > 1:
+        out.append("<h2>Day by day</h2>")
+        picked = (0, 2, 3, *range(5, len(modes)))
+        rows = [[time.strftime("%d.%m.", time.gmtime(t0 + i * 86400))]
+                + [c for m in picked for c in cell(bh[m][i * 24:i * 24 + 24].sum(axis=0))[:2]] for i in range(days)]
+        out.append(table(["Day from"] + [f"{modes[m]} {c}" for m in picked for c in ("trades", "PF")], rows))
 
     out.append("<h2>Every hour (performing only)</h2>")
     rows = [[when(t0 + h * 3600), *cell(bh[2][h]), *cell(bh[3][h])[1:2]] for h in range(len(bh[2]))]

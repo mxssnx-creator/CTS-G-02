@@ -31,11 +31,13 @@ RATIOS = (1.5, 3.0, 5.0)          # stop as a multiple of the target; a config v
 TFS = {"short": (1, 5, 15), "medium": (5, 15, 60), "long": (5, 15, 60), "core": (1, 5, 15), "engine": (1,)}
 UNITS = [f"TP {s}" for r in STEPS for s in STEPS[r]] + [f"Trail {a}-{g}" for r in TRAILS for a, g in TRAILS[r]]
 RANGE_OF_UNIT = [r for r in STEPS for _ in STEPS[r]] + [r for r in TRAILS for _ in TRAILS[r]]
-MAIN_N = ((5,), (10, 50))
+# Stage rules, read from the set's closed results over all symbols (long and short apart). scripts/lastn_study.py
+# found that only long windows with a high floor pick winners; short windows are kept for comparison.
 REAL_N = (10,)
-FLOORS = (1.0, 1.5, 3.0)
-RULES = [("base", None, None)] + [("main", n, f) for n in MAIN_N for f in FLOORS] + [
-    ("real", n, f) for n in MAIN_N for f in FLOORS]
+RULES = [("base", None, None)] + [("main", n, f) for n, floors in
+         (((10, 50), (1.0, 3.0)), ((50, 200), (1.0, 3.0)), ((100,), (1.0, 5.0, 8.0))) for f in floors] + [
+         ("real", (10, 50), 1.0), ("real", (10, 50), 3.0), ("real", (50, 200), 3.0), ("real", (100,), 5.0)]
+GATES = (("main", (50, 200), 3.0), ("main", (100,), 5.0), ("main", (100,), 8.0))   # also traded as fixed modes
 # per set (one exit) on one symbol and side, from its own settled results
 FILTERS = ("every signal", "pause 60 min after a loss", "only after a loss", "only after a win",
            "Axis last 4 positive", "Axis prev 12 positive", "Axis continuation (2 wins)", "Axis pause after 2 losses",
@@ -446,6 +448,12 @@ def main() -> None:
              "Performing only": (choice, seen, True, no),
              "Performing only + Block auto": (choice, seen, True, block),
              "Performing only + Block always": (choice, seen, True, ~no)}
+    for stage, win, floor in GATES:                                   # every variant behind one fixed last-N gate
+        r = RULES.index((stage, win, floor))
+        fixed = np.broadcast_to(np.arange(len(HOLDS)) * len(RULES) * len(FILTERS) + r * len(FILTERS),
+                                (len(UNITS), nh, len(HOLDS))).astype(np.int32)
+        specs[f"Gate: last {'/'.join(map(str, win))} PF ≥ {floor:g}"] = (fixed, np.zeros_like(fixed, float), False,
+                                                                        np.zeros(fixed.shape, bool))
     by_block, by_hour, hourly_units = [], [], {}
     four4 = lambda x: x.reshape(x.shape[0], nb, 4, 4).sum(axis=2)          # [unit, hour, 4] -> [unit, block, 4]
     for name, (ch, sn, perf, blk) in specs.items():
@@ -478,6 +486,8 @@ def main() -> None:
                         raised = pick(traded, ch, sn, True, blk).sum(axis=(0, 1))
                         variants.append({"lookbackH": look, "recalcH": every, "minTrades": mn, "score": score, "lanes": lanes,
                                          "trades": int(tot[0]), "pf": float(round(core.pf_of(tot[1], tot[2]), 3)),
+                                         "gp": float(tot[1]), "gl": float(tot[2]), "gpBlock": float(raised[1]),
+                                         "glBlock": float(raised[2]),
                                          "pfBlock": float(round(core.pf_of(raised[1], raised[2]), 3)),
                                          "hoursUp": int((hours[:, 1] > hours[:, 2]).sum()),
                                          "hours": int((hours[:, 0] > 0).sum())})

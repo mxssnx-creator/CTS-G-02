@@ -47,7 +47,7 @@ def job(args: tuple):
     sig, tf, trend, p = args
     ex_list = exits()
     shape = (len(ex_list), len(SIDES), 3, len(ts.FILTERS))
-    out = np.zeros((int(np.prod(shape[:3])), 1, len(ts.FILTERS), 6))
+    out = np.zeros((int(np.prod(shape[:3])), 1, len(ts.FILTERS), 6), np.float32)
     everything = ts._data[:]
     for at in range(0, len(everything), 10):                     # ten symbols at a time keeps memory small
         ts._data[:] = everything[at:at + 10]

@@ -15,6 +15,7 @@ it has closed; the entry is the NEXT 1m bar's open; inside a bar the stop wins.
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import subprocess
 import tempfile
@@ -450,6 +451,29 @@ SIGNALS.update({
     "pull-21-55": ("follow", lambda s: sig_pullback(s, 21, 55)),
     "donch-10": ("follow", lambda s: sig_donch(s, 10)),
 })
+
+
+def removed_signals() -> set:
+    """Indications scripts/pretest.py found not to perform: they are not registered.
+    PULSE_ALL_SIGNALS=1 registers everything (tests and the pretest itself)."""
+    if os.environ.get("PULSE_ALL_SIGNALS"):
+        return set()
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "removed_indications.json")) as f:
+            return set(json.load(f)["removed"])
+    except FileNotFoundError:
+        return set()
+
+
+def drop_removed() -> None:
+    global DEFAULT_SIGNALS
+    gone = removed_signals()
+    for name in gone:
+        SIGNALS.pop(name, None)
+    DEFAULT_SIGNALS = tuple(n for n in DEFAULT_SIGNALS if n not in gone)
+
+
+drop_removed()
 
 
 def signal_events(cache: Dict[int, Tuple[Series, np.ndarray]], bars: np.ndarray, sig: str, tf: int,

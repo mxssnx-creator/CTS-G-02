@@ -14,7 +14,7 @@ from typing import Callable, Dict, List, Tuple
 
 import numpy as np
 
-from strategy_core import (SIGNALS, Exit, Series, _ev, _onset, _state, rolling_max, rolling_min, rolling_std, shift,
+from strategy_core import (SIGNALS, drop_removed, Exit, Series, _ev, _onset, _state, rolling_max, rolling_min, rolling_std, shift,
                            sma, ema, wilder, wma, sig_emax, sig_rsimom, sig_donch, sig_swing, sig_ichi, sig_hma,
                            sig_vwapside, sig_zscore, sig_rsistate)
 
@@ -356,7 +356,9 @@ def register() -> None:
 
 def signals_of(rng: str, kinds: Tuple[str, ...] = ("direction", "move", "active", "signal", "cts-g")) -> List[str]:
     out = [f"{n}:{SUFFIX[rng]}" for n, v in SOURCES.items() if v[0] in kinds]
-    return out + (signal_cts_g.signals_of(SUFFIX[rng]) if "cts-g" in kinds else [])
+    out += signal_cts_g.signals_of(SUFFIX[rng]) if "cts-g" in kinds else []
+    return [s for s in out if s in SIGNALS]
 
 
 register()
+drop_removed()
