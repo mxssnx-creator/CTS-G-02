@@ -334,7 +334,12 @@ class CoreEngine:
         best: Dict[str, Dict[str, Any]] = {}
         settled = fired = passed = 0
         gp = gl = 0.0
+        last_sig = None
         for sg in cfg.fast_signals:
+            if sg.sig != last_sig:       # indicator memos are only shared by one signal's variants
+                last_sig = sg.sig
+                for _i, _b, cache in rows:
+                    cache.clear()
             tb = core.progress_table(rows, sg, cfg.fast_exits, cfg.cost, cfg.sl_min)
             if not len(tb["ex"]):
                 continue

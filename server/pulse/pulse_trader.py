@@ -3985,11 +3985,12 @@ class Pulse:
 
     def _core_fetch(self, symbols: List[str], limit: int, end_ms: Optional[int] = None) -> int:
         got = 0
-        for i in range(0, len(symbols), 4):
+        for i in range(0, len(symbols), 8):
             if time.time() < self.kline_ban or self._core_stop:
                 break
+            t0 = time.time()
             reqs = []
-            for sym in symbols[i:i + 4]:
+            for sym in symbols[i:i + 8]:
                 q = {"symbol": sym, "interval": "1m", "limit": str(limit)}
                 if end_ms:
                     q["endTime"] = str(end_ms)
@@ -4010,7 +4011,7 @@ class Pulse:
                 if rows:
                     got += 1
                     self.core.ingest(extra["symbol"], rows)
-            time.sleep(0.25)
+            time.sleep(max(0.0, 8 / 11.0 - (time.time() - t0)))  # just under the public rate limit
         return got
 
     def _core_backfill(self, symbols: List[str]) -> None:
