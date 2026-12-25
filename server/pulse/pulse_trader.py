@@ -151,11 +151,14 @@ STAGGER_S = 0.12
 DD_HALT = 0.18
 EQ_MIN = 0.20
 RECV = 5000
-TAG = "G" + (
+TAG = os.environ.get("PULSE_TAG", "").strip() or "G" + (
     CONN_SHORT.split("-")[-1]
     if CONN_SHORT.split("-")[-1].startswith("x")
     else "x01"
 )
+# overlay "sharedAccount": another engine or a person trades the same account. Orders are then
+# sized to OUR quantity (never "close the whole side") and symbols they hold are not entered.
+SHARED_ACCOUNT = False
 SL_TYPES = {"STOP_MARKET", "STOP", "TRIGGER_MARKET"}
 TP_TYPES = {"TAKE_PROFIT_MARKET", "TAKE_PROFIT", "TP_MARKET"}
 
@@ -259,6 +262,8 @@ def ctrl_payload(
     close_side = "SELL" if str(side).upper() == "LONG" else "BUY"
     if not otype:
         otype = "STOP_MARKET" if is_sl else "TAKE_PROFIT_MARKET"
+    if SHARED_ACCOUNT:
+        close_pos, with_qty = False, True
     body: Dict[str, Any] = {
         "symbol": symbol,
         "type": otype,
@@ -676,7 +681,8 @@ class Pulse:
         self.core_queue: Deque[Dict[str, Any]] = deque(maxlen=400)
         self._core_stop = False
         self.core_tried: Dict[str, float] = {}
-        self.core_fired = self.core_filled = self.core_rejected = self.core_late = self.core_capped = 0
+        self.core_fired = self.core_filled = self.core_rejected = self.core_late = self.core_capped = self.core_foreign = 0
+        self.foreign_syms: set = set()
         self.block_last_emit = 0.0
         self.overlay_mtime = 0.0
         self.overlay: Dict[str, Any] = {}
@@ -1473,7 +1479,7 @@ class Pulse:
             for s in SYMBOLS:
                 if s not in set(chosen):
                     chosen.append(s)
-        elif wild or cap <= 0:
+        elif cap <= 0:
             chosen = names
         else:
             chosen = []
@@ -2229,10 +2235,9 @@ class Pulse:
         sl_b = self._ctrl_body(pos, "sl", want_sl)
         tp_b = self._ctrl_body(pos, "tp", want_tp)
         for b, ch in ((sl_b, "u"), (tp_b, "v")):
-            b["closePosition"] = "true"
-            b["clientOrderID"] = self.cid(ch, pos=pos)
-            if "closePosition" in b:
+            if not SHARED_ACCOUNT:
                 b["closePosition"] = "true"
+            b["clientOrderID"] = self.cid(ch, pos=pos)
         r = self.api.batch_place([sl_b, tp_b])
         self.did_io = True
         data = r.get("data") or {}
@@ -2469,6 +2474,8 @@ class Pulse:
         pid = str(getattr(pos, "position_id", "") or "")
         if pid:
             forms.append({"positionId": pid, "clientOrderID": self.cid("c", pos=pos)})
+        if SHARED_ACCOUNT:
+            forms = forms[:1]
         r: Dict[str, Any] = {}
         for extra in forms:
             body = {
@@ -3072,6 +3079,8 @@ class Pulse:
         self.cts = cts
         ov = load_json_file(OVERLAY_PATH)
         self.overlay = ov
+        global SHARED_ACCOUNT
+        SHARED_ACCOUNT = bool(ov.get("sharedAccount", False))
         try:
             self.overlay_mtime = os.path.getmtime(OVERLAY_PATH)
         except Exception:
@@ -3919,6 +3928,9 @@ class Pulse:
             sym = sig["symbol"]
             if sym in self.open:
                 continue
+            if SHARED_ACCOUNT and self.foreign_holds(sym):
+                self.core_foreign += 1
+                continue
             if (self.px.get(sym) or 0) <= 0:
                 self.refresh_px_one(sym)
             before = len(self.open)
@@ -4022,6 +4034,15 @@ class Pulse:
                 self.core.error = traceback.format_exc()[-300:]
                 log("CORE loop " + self.core.error)
                 time.sleep(5.0)
+
+    def foreign_holds(self, sym: str) -> bool:
+        """Another system has a position (as of the last reconcile) or a resting order here."""
+        if sym in self.foreign_syms:
+            return True
+        return any(o.get("symbol") == sym and not self.order_is_ours(o) for o in self.list_orders())
+
+    def core_alone(self) -> bool:
+        return bool(self.core.cfg.enabled and self.core.cfg.only)
 
     def maybe_entries(self) -> None:
         if self.halted:
@@ -4253,7 +4274,9 @@ class Pulse:
                     ours.liq = liq
                 if pid:
                     ours.position_id = pid
-                if px > 0:
+                if px > 0 and SHARED_ACCOUNT and qty > ours.qty * 1.000001:
+                    pass  # the side also holds someone else's size: our book keeps our own fill
+                elif px > 0:
                     ours.qty = qty
                     ours.entry = px
                     ours.notional = qty * px
@@ -4321,6 +4344,7 @@ class Pulse:
             self.open.pop(sym, None)
             self.cooldown[sym] = time.time() + 90.0
         self.ignored_foreign = len(foreign)
+        self.foreign_syms = {k.split(":")[0] for k in foreign}
         ours_live = {k.split(":")[0] for k in live if k not in {x.split(":")[0] for x in foreign}}
         book_syms = set(self.open)
         issues = []
@@ -4612,6 +4636,7 @@ class Pulse:
             "block": self.block.snapshot(),
             "core": {**self.core.snapshot(), "fired": self.core_fired, "filled": self.core_filled,
                      "rejected": self.core_rejected, "late": self.core_late, "capped": self.core_capped,
+                     "foreignSkipped": self.core_foreign, "tag": TAG, "sharedAccount": SHARED_ACCOUNT,
                      "open": sum(1 for p in self.open.values() if p.core_lane)},
             "pulse": self.pulse_snapshot(),
             "coord": self.coord.snapshot(),
@@ -5130,6 +5155,12 @@ class Pulse:
     def _hist_loop(self) -> None:
         while not self._hist_stop:
             try:
+                if self.core_alone():
+                    # the legacy Set replay has no say in core entries: free its CPU and history
+                    if self.sets.bars:
+                        self.sets.trim_bars([])
+                    time.sleep(2.0)
+                    continue
                 for s in SYMBOLS:
                     bars = self.klines_tf.get("1m", {}).get(s) or self.klines.get(s) or []
                     if bars:
@@ -5179,7 +5210,8 @@ class Pulse:
                     self.refresh_balance()
                 self.refresh_klines()
                 self.refresh_vol1h()
-                self.process_indications()
+                if not self.core_alone():
+                    self.process_indications()
                 self.update_regime()
             except Exception:
                 self.errors += 1
