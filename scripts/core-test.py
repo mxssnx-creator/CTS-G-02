@@ -173,5 +173,102 @@ rok, _ = core.progress_gate(rev, prog)
 check("fast-load-order-independent",
       {(int(rev["sym"][i]), int(rev["ex"][i]), rev["tin"][i]) for i in np.flatnonzero(rok)} == gated)
 
+# ── core positions: independent orders, exits never touch each other ──────────
+import time as _time
+from collections import deque as _deque
+from unittest.mock import MagicMock
+import pulse_trader as pt
+
+
+class FakeApi:
+    def __init__(self):
+        self.orders, self.markets, self.cancelled, self.n, self.path_cd = {}, [], [], 0, {}
+
+    def post(self, path, body):
+        self.n += 1
+        oid = str(1000 + self.n)
+        if body["type"] == "MARKET":
+            self.markets.append(body)
+            return {"code": 0, "data": {"order": {"orderId": oid, "avgPrice": "101"}}}
+        self.orders[oid] = {**body, "orderId": oid, "status": "NEW"}
+        return {"code": 0, "data": {"order": {"orderId": oid}}}
+
+    def get(self, path, q=None):
+        if path.endswith("openOrders"):
+            return {"code": 0, "data": {"orders": [o for o in self.orders.values() if o["status"] == "NEW"]}}
+        o = self.orders.get(str((q or {}).get("orderId")))
+        return {"code": 0, "data": {"order": o}} if o else {"code": 1, "msg": "order not exist"}
+
+    def delete(self, path, q):
+        o = self.orders.get(str(q.get("orderId")))
+        if not o or o["status"] != "NEW":
+            return {"code": 1, "msg": "order not exist"}
+        o["status"] = "CANCELED"
+        self.cancelled.append(o["orderId"])
+        return {"code": 0, "data": {}}
+
+
+class Desk(pt.Pulse):
+    def __init__(self):
+        self.api, self.open, self.closed, self.ctrl_skip, self._oo_cache = FakeApi(), {}, _deque(), {}, {}
+        self.contracts, self.px, self.seen_fill_cids, self.cooldown = {}, {"T-USDT": 100.0}, set(), {}
+        self.position_cost_pct, self.control_orders, self.halted = 0.1, True, False
+        self.wins = self.losses = self.consec_loss = self.errors = 0
+        self.core = MagicMock()
+        self.core.cfg.cost, self.core.cfg.max_per_symbol, self.core.cfg.enabled, self.core.cfg.only = 0.001, 3, True, True
+        self.booked = []
+        self.core.on_close = lambda *a: self.booked.append(a)
+
+    def __getattr__(self, name):              # everything unrelated to orders and books is inert
+        m = MagicMock()
+        object.__setattr__(self, name, m)
+        return m
+
+    def clamp_ctrl_price(self, pos, kind, price):
+        return price
+
+
+def _pos(desk, lane, qty):
+    p = pt.Position(symbol="T-USDT", side="LONG", qty=qty, entry=100.0, opened_at=_time.time(), sl=99.0, tp=101.0,
+                    peak=100.0, notional=qty * 100.0, sl_pct=0.01, tp_pct=0.01, client_id=f"Gx-{lane}", ours=True)
+    p.core_lane = p.key = lane
+    p.key = f"T-USDT#{lane}"
+    p.core_ind, p.core_exit = lane, "x"
+    desk.open[p.key] = p
+    desk.core_protect(p)
+    return p
+
+
+desk = Desk()
+a, b = _pos(desk, "a", 1.0), _pos(desk, "b", 2.0)
+orders = desk.api.orders
+check("core-orders-per-position",
+      len(orders) == 4 and all("closePosition" not in o and float(o["quantity"]) in (1.0, 2.0) for o in orders.values()),
+      f"{[(o['type'], o['quantity']) for o in orders.values()]}")
+orders[a.tp_oid].update(status="FILLED", avgPrice="101")
+a_sl = a.sl_oid
+desk._oo_cache.clear()
+desk.core_check_fills()
+want = 1.0 * 100.0 * (0.01 - 0.001)
+check("core-exchange-fill-booked", list(desk.open) == [b.key] and len(desk.closed) == 1
+      and abs(desk.closed[0].pnl - want) < 1e-9 and abs(desk.booked[0][4] - (0.01 - 0.001)) < 1e-12,
+      f"pnl={desk.closed[0].pnl if desk.closed else None} want={want}")
+check("core-other-position-untouched", orders[b.sl_oid]["status"] == orders[b.tp_oid]["status"] == "NEW"
+      and desk.api.cancelled == [a_sl] and not desk.api.markets, f"cancelled={desk.api.cancelled}")
+desk.close_pos(b, 101.0, "hold")
+check("core-market-close-own-quantity", len(desk.api.markets) == 1 and float(desk.api.markets[0]["quantity"]) == 2.0
+      and "closePosition" not in desk.api.markets[0] and not desk.open and len(desk.closed) == 2,
+      f"{desk.api.markets}")
+c = _pos(desk, "c", 1.0)
+desk.api.orders[c.sl_oid].update(status="FILLED", avgPrice="99")
+desk.close_pos(c, 99.0, "hold")
+check("core-close-no-symbol-cooldown", "T-USDT" not in desk.cooldown, f"{desk.cooldown}")
+check("core-no-market-after-fill", len(desk.api.markets) == 1 and not desk.open
+      and abs(desk.closed[-1].pnl - 100.0 * (-0.01 - 0.001)) < 1e-9, f"markets={len(desk.api.markets)}")
+d, e = _pos(desk, "d", 1.0), _pos(desk, "e", 1.0)
+check("core-slot-per-lane", desk.core_slot({"symbol": "T-USDT", "lane": "d"}) is None
+      and desk.core_slot({"symbol": "T-USDT", "lane": "f"}) == "T-USDT#f"
+      and _pos(desk, "f", 1.0) and desk.core_slot({"symbol": "T-USDT", "lane": "g"}) is None, "")
+
 print(f"core-test {'FAIL ' + str(FAILS) if FAILS else 'all passed'}")
 raise SystemExit(1 if FAILS else 0)
