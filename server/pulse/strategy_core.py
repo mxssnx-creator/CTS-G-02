@@ -477,7 +477,7 @@ class Exit:
         return tp, sl, arm, give, hold
 
 
-def run_exit(bars_o: np.ndarray, bars_h: np.ndarray, bars_l: np.ndarray, bars_c: np.ndarray,
+def _run_side(bars_o: np.ndarray, bars_h: np.ndarray, bars_l: np.ndarray, bars_c: np.ndarray,
              idx: np.ndarray, dirs: np.ndarray, ex: Exit, cost: float, sl_min: float):
     """Simulate one exit over sorted signal events. Returns (event_no, exit_idx(-1=open), gross_ret, why)."""
     ne = len(idx)
@@ -492,6 +492,24 @@ def run_exit(bars_o: np.ndarray, bars_h: np.ndarray, bars_l: np.ndarray, bars_c:
     k = kernel().ck_run(bars_o, bars_h, bars_l, bars_c, len(bars_c), idx, dirs, ne, tp, sl, arm, give, hold,
                         out_ev, out_exit, out_ret, out_why)
     return out_ev[:k], out_exit[:k], out_ret[:k], out_why[:k]
+
+
+def run_exit(bars_o: np.ndarray, bars_h: np.ndarray, bars_l: np.ndarray, bars_c: np.ndarray,
+             idx: np.ndarray, dirs: np.ndarray, ex: Exit, cost: float, sl_min: float):
+    """Simulate one exit over sorted signal events. Long and short are independent books: each side
+    holds its own single position, so an open short never suppresses a long signal or the reverse.
+    Returns (event_no, exit_idx(-1=open), gross_ret, why) in event order."""
+    up = dirs > 0
+    if up.all() or not up.any():
+        return _run_side(bars_o, bars_h, bars_l, bars_c, idx, dirs, ex, cost, sl_min)
+    parts = []
+    for side in (np.flatnonzero(up), np.flatnonzero(~up)):
+        ev, xi, ret, why = _run_side(bars_o, bars_h, bars_l, bars_c, np.ascontiguousarray(idx[side]),
+                                     np.ascontiguousarray(dirs[side]), ex, cost, sl_min)
+        parts.append((side[ev], xi, ret, why))
+    ev, xi, ret, why = (np.concatenate([p[k] for p in parts]) for k in range(4))
+    order = np.argsort(ev, kind="stable")
+    return ev[order].astype(np.int32), xi[order], ret[order], why[order]
 
 
 # ── lanes and evaluation ──────────────────────────────────────────────────────
@@ -685,7 +703,8 @@ def progress_gate(tb: Dict[str, np.ndarray], prog: Progress, rows: Optional[np.n
     base = float(tb["tin"].min()) - 1.0
     span = 1e9
     qt = tb["tin"][rows] - base
-    for group, windows in ((ex, prog.lane_n), (ex * 100_000 + sym, prog.sym_n)):
+    side = ex * 2 + (tb["dir"] > 0)                            # long and short are judged on their own results
+    for group, windows in ((side, prog.lane_n), (side * 100_000 + sym, prog.sym_n)):
         if not windows:
             continue
         g, x, net = group[settled], tb["tout"][settled] - base, tb["net"][settled]

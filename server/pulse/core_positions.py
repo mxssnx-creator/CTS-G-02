@@ -36,10 +36,11 @@ class CorePositions:
 
     def core_slot(self, sig: Dict[str, Any]) -> Optional[str]:
         """Book key for a new core position, or None when this lane already holds one on the symbol
-        or the symbol is at its limit."""
+        and side, or that side of the symbol is at its limit. Long and short are counted apart."""
         sym = sig["symbol"]
-        key = f"{sym}#{sig['lane']}"
-        mine = [p for p in list(self.open.values()) if p.symbol == sym]
+        side = "LONG" if sig["dir"] > 0 else "SHORT"
+        key = f"{sym}#{sig['lane']}#{side}"
+        mine = [p for p in list(self.open.values()) if p.symbol == sym and (not p.core_lane or p.side == side)]
         if key in self.open or any(not p.core_lane for p in mine):
             return None
         limit = self.core.cfg.max_per_symbol if self.core_alone() else 1

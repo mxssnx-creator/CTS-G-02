@@ -161,7 +161,7 @@ for tin in times:
 check("fast-live-equals-sim", wrong == 0 and seen > 0, f"minutes={len(times)} entries={seen} differing={wrong}")
 one_tb = {"ex": np.zeros(3), "sym": np.zeros(3), "tin": np.array([60.0, 120.0, 9000.0]),
           "tout": np.array([600.0, np.inf, np.inf]), "net": np.array([0.01, np.nan, np.nan]),
-          "ls": np.zeros(3), "ws": np.zeros(3)}
+          "ls": np.zeros(3), "ws": np.zeros(3), "dir": np.ones(3)}
 g1 = core.Progress(lane_n=(1,), sym_n=(), min_pf=1.0, max_age_h=2)
 check("fast-settled-only-and-age", list(core.progress_gate(one_tb, g1)[0]) == [False, False, False])
 g2 = core.Progress(lane_n=(1,), sym_n=(), min_pf=1.0, max_age_h=3)
@@ -239,7 +239,7 @@ def _pos(desk, lane, qty):
     p = pt.Position(symbol="T-USDT", side="LONG", qty=qty, entry=100.0, opened_at=_time.time(), sl=99.0, tp=101.0,
                     peak=100.0, notional=qty * 100.0, sl_pct=0.01, tp_pct=0.01, client_id=f"Gx-{lane}", ours=True)
     p.core_lane = p.key = lane
-    p.key = f"T-USDT#{lane}"
+    p.key = f"T-USDT#{lane}#LONG"
     p.core_ind, p.core_exit = lane, "x"
     desk.open[p.key] = p
     desk.core_protect(p)
@@ -273,9 +273,15 @@ check("core-close-no-symbol-cooldown", "T-USDT" not in desk.cooldown, f"{desk.co
 check("core-no-market-after-fill", len(desk.api.markets) == 1 and not desk.open
       and abs(desk.closed[-1].pnl - 100.0 * (-0.01 - 0.001)) < 1e-9, f"markets={len(desk.api.markets)}")
 d, e = _pos(desk, "d", 1.0), _pos(desk, "e", 1.0)
-check("core-slot-per-lane", desk.core_slot({"symbol": "T-USDT", "lane": "d"}) is None
-      and desk.core_slot({"symbol": "T-USDT", "lane": "f"}) == "T-USDT#f"
-      and _pos(desk, "f", 1.0) and desk.core_slot({"symbol": "T-USDT", "lane": "g"}) is None, "")
+_sig = lambda lane, d=1: {"symbol": "T-USDT", "lane": lane, "dir": d}
+check("core-slot-per-lane", desk.core_slot(_sig("d")) is None and desk.core_slot(_sig("f")) == "T-USDT#f#LONG"
+      and _pos(desk, "f", 1.0) and desk.core_slot(_sig("g")) is None, "")
+check("core-slot-short-independent", desk.core_slot(_sig("d", -1)) == "T-USDT#d#SHORT"
+      and desk.core_slot(_sig("g", -1)) == "T-USDT#g#SHORT", "")
+_o = np.full(60, 100.0); _h = _o + 0.1; _l = _o - 0.1
+_ev, _xi, _ret, _w = core.run_exit(_o, _h, _l, _o.copy(), np.array([1, 3, 5, 7], np.int32),
+                                   np.array([1, -1, 1, -1], np.int8), core.Exit(20, 2.0, 0.0), 0.001, 0.005)
+check("exit-long-short-independent", list(_ev) == [0, 1], f"events taken={list(_ev)}")
 
 desk = Desk()
 old = _pos(desk, "old", 1.0)

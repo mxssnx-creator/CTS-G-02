@@ -288,6 +288,7 @@ class CoreEngine:
                 continue
             cache: Dict = {}
             seen: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+            sides: set = set()
             for rank, lane in enumerate(lanes):
                 sk = lane.signal.key
                 got = seen.get(sk)
@@ -301,10 +302,14 @@ class CoreEngine:
                     continue
                 self.emitted[key] = bar_t
                 tp, sl, arm, give, hold = lane.exit.fracs(cfg.cost, cfg.sl_min)
+                if int(dirs[-1]) in sides:                  # best seat per symbol AND side
+                    continue
+                sides.add(int(dirs[-1]))
                 out.append({"rank": rank, "symbol": sym, "dir": int(dirs[-1]), "lane": lane.key,
                             "indication": sk, "exit": lane.exit.key, "tp": tp, "sl": sl, "arm": arm,
                             "give": give, "holdS": hold * 60, "t": bar_t + 60.0})
-                break
+                if len(sides) == 2:
+                    break
         if len(self.emitted) > 20000:
             cut = now - 7200
             self.emitted = {k: v for k, v in self.emitted.items() if v >= cut}
@@ -332,7 +337,7 @@ class CoreEngine:
         keep = (cfg.progress.max_age_h + 24) * 60
         names = [s for s, _ in items]
         rows = [(i, b[-keep:], {}) for i, (_s, b) in enumerate(items)]
-        best: Dict[str, Dict[str, Any]] = {}
+        best: Dict[tuple, Dict[str, Any]] = {}
         settled = fired = passed = 0
         gp = gl = 0.0
         last_sig = None
@@ -355,11 +360,12 @@ class CoreEngine:
             for row, sc in zip(pend[ok], score[ok]):
                 passed += 1
                 sym = names[int(tb["sym"][row])]
-                if sym in best and best[sym]["score"] >= sc:
+                side = int(tb["dir"][row])
+                if (sym, side) in best and best[(sym, side)]["score"] >= sc:
                     continue
                 ex = cfg.fast_exits[int(tb["ex"][row])]
                 tp, sl, arm, give, hold = ex.fracs(cfg.cost, cfg.sl_min)
-                best[sym] = {"symbol": sym, "dir": int(tb["dir"][row]), "lane": f"{sg.key}|{ex.key}",
+                best[(sym, side)] = {"symbol": sym, "dir": int(tb["dir"][row]), "lane": f"{sg.key}|{ex.key}",
                              "indication": sg.key, "exit": ex.key, "tp": tp, "sl": sl, "arm": arm, "give": give,
                              "holdS": hold * 60, "t": newest + 60.0, "score": float(sc)}
             if on_step:
