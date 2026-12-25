@@ -25,7 +25,7 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PULSE_CONN=%i
 Nice=-5
 CPUWeight=200
-MemoryHigh=400M
+MemoryHigh=512M
 MemoryMax=640M
 TasksMax=128
 LimitNOFILE=4096

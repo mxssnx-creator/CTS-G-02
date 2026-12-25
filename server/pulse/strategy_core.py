@@ -305,6 +305,108 @@ SIGNALS: Dict[str, Tuple[str, Callable[[Series], np.ndarray]]] = {
 }
 
 
+# ── indications ported from cts-a-o (its "states"; here an entry is the bar a state begins) ──
+
+def wma(x: np.ndarray, n: int) -> np.ndarray:
+    out = np.full(len(x), np.nan)
+    if len(x) >= n:
+        w = np.arange(1, n + 1, dtype=np.float64)
+        out[n - 1:] = np.lib.stride_tricks.sliding_window_view(x, n) @ w / w.sum()
+    return out
+
+
+def _state(long: np.ndarray, short: np.ndarray) -> np.ndarray:
+    return _onset(_ev(long, short))
+
+
+def sig_rsistate(s: Series, p: int, up: float, dn: float) -> np.ndarray:
+    r = s.rsi(p)
+    out = _state(r > up, r < dn)
+    out[: p * 3] = 0
+    return out
+
+
+def sig_vwapside(s: Series, n: int) -> np.ndarray:
+    vw = s.vwap(n)
+    return _state(s.c > vw, s.c < vw)
+
+
+def sig_swing(s: Series, n: int) -> np.ndarray:
+    hi = s.memo(f"max{n}", lambda: rolling_max(s.h, n))
+    lo = s.memo(f"min{n}", lambda: rolling_min(s.l, n))
+    q = (hi - lo) * 0.25
+    return _state(s.c > hi - q, s.c < lo + q)
+
+
+def sig_emastoch(s: Series) -> np.ndarray:
+    hi, lo = rolling_max(s.h, 14), rolling_min(s.l, 14)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        k = np.where(hi > lo, (s.c - lo) / (hi - lo) * 100.0, np.nan)
+    e, slow = s.ema(21), s.ema(55)
+    out = _state((e > slow) & (k < 25), (e < slow) & (k > 75))
+    out[:55] = 0
+    return out
+
+
+def sig_zscore(s: Series, p: int, t: float) -> np.ndarray:
+    mean, sd = sma(s.c, p), rolling_std(s.c, p)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        z = np.where(sd > 0, (s.c - mean) / sd, np.nan)
+    return _state(z < -t, z > t)
+
+
+def sig_ichi(s: Series, t: int, k: int, b: int, cloud: bool) -> np.ndarray:
+    mid = lambda n: (rolling_max(s.h, n) + rolling_min(s.l, n)) / 2.0
+    ten, kij = mid(t), mid(k)
+    if not cloud:
+        return _state(ten > kij, ten < kij)
+    a, sb = shift((ten + kij) / 2.0, k), shift(mid(b), k)   # spans computed k bars ago: causal
+    return _state((s.c > np.maximum(a, sb)) & (ten > kij), (s.c < np.minimum(a, sb)) & (ten < kij))
+
+
+def sig_hma(s: Series, p: int) -> np.ndarray:
+    d = 2.0 * wma(s.c, max(1, round(p / 2))) - wma(s.c, p)
+    root = max(1, round(p ** 0.5))
+    h = np.full(s.n, np.nan)
+    ok = np.flatnonzero(np.isfinite(d))
+    if len(ok):
+        h[ok[0]:] = wma(d[ok[0]:], root)
+    slope = h - shift(h)
+    return _state(slope > 0, slope < 0)
+
+
+def sig_connors(s: Series) -> np.ndarray:
+    """Connors RSI: mean of RSI(3), RSI(2) of the up/down streak and the 100-bar rank of the last change."""
+    d = np.sign(np.diff(s.c, prepend=s.c[0]))
+    idx = np.arange(s.n)
+    start = np.maximum.accumulate(np.where(np.diff(d, prepend=d[0] + 1) != 0, idx, 0))
+    streak = d * (idx - start + 1)
+    st = Series(np.column_stack([s.t, streak, streak, streak, streak, s.v]))
+    roc = np.diff(s.c, prepend=s.c[0]) / s.c
+    rank = np.full(s.n, np.nan)
+    if s.n > 100:
+        win = np.lib.stride_tricks.sliding_window_view(roc, 101)
+        rank[100:] = (win[:, :-1] < win[:, -1:]).mean(axis=1) * 100.0
+    crsi = (s.rsi(3) + st.rsi(2) + rank) / 3.0
+    return _state(crsi < 10, crsi > 90)
+
+
+DEFAULT_SIGNALS: Tuple[str, ...] = tuple(SIGNALS)
+SIGNALS.update({
+    "rsi-mom-14-25": ("follow", lambda s: sig_rsistate(s, 14, 75, 25)),
+    "rsi-mom-21-20": ("follow", lambda s: sig_rsistate(s, 21, 80, 20)),
+    "rsi-mid-60-40": ("follow", lambda s: sig_rsistate(s, 14, 60, 40)),
+    "dir-vwap-60": ("follow", lambda s: sig_vwapside(s, 60)),
+    "move-swing-8": ("follow", lambda s: sig_swing(s, 8)),
+    "ema-stoch": ("follow", sig_emastoch),
+    "z-50-2.5": ("fade", lambda s: sig_zscore(s, 50, 2.5)),
+    "ichi-tk-9": ("follow", lambda s: sig_ichi(s, 9, 26, 52, False)),
+    "ichi-cloud-9": ("follow", lambda s: sig_ichi(s, 9, 26, 52, True)),
+    "hma-55": ("follow", lambda s: sig_hma(s, 55)),
+    "connors": ("fade", sig_connors),
+})
+
+
 def signal_events(cache: Dict[int, Tuple[Series, np.ndarray]], bars: np.ndarray, sig: str, tf: int,
                   trend: bool) -> Tuple[np.ndarray, np.ndarray]:
     """(1m indices of the deciding bar, directions) for one indication on one timeframe.
@@ -405,7 +507,7 @@ class Lane:
 
 def signal_grid(tfs: Sequence[int] = TIMEFRAMES, sigs: Optional[Sequence[str]] = None,
                 trends: Sequence[bool] = (False, True)) -> List[Signal]:
-    return [Signal(s, tf, tr) for s in (sigs or list(SIGNALS)) for tf in tfs for tr in trends]
+    return [Signal(s, tf, tr) for s in (sigs or DEFAULT_SIGNALS) for tf in tfs for tr in trends]
 
 
 def exit_grid(steps: Sequence[int], ratios: Sequence[float], trails: Sequence[float]) -> List[Exit]:

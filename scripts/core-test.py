@@ -61,7 +61,7 @@ check("short-tp", why[0] == 2 and r[0] > 0, f"{r} {why}")
 # no look-ahead: events on a prefix equal the events of the full series
 bars = walk()
 bad = []
-for sg in core.signal_grid():
+for sg in core.signal_grid(sigs=list(core.SIGNALS)):
     full_i, full_d = core.signal_events({}, bars, sg.sig, sg.tf, sg.trend)
     for cut in (4000, 5003):
         pre_i, pre_d = core.signal_events({}, bars[:cut], sg.sig, sg.tf, sg.trend)
@@ -69,7 +69,7 @@ for sg in core.signal_grid():
         if not (np.array_equal(pre_i, full_i[want]) and np.array_equal(pre_d, full_d[want])):
             bad.append((sg.key, cut))
             break
-check("signals-causal", not bad, f"{len(core.signal_grid())} signals {bad[:4]}")
+check("signals-causal", not bad, f"{len(core.signal_grid(sigs=list(core.SIGNALS)))} signals {bad[:4]}")
 
 # live = simulation: signals_now emits exactly the simulated events, minute by minute
 with tempfile.TemporaryDirectory() as td:

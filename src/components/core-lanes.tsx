@@ -65,7 +65,7 @@ export function CoreSettings({ overlay, patch }: { overlay: PulseOverlay; patch:
       <h3 className="text-xs font-medium text-muted uppercase">Window lanes (1–60 minute)</h3>
       <div className="grid gap-3 sm:grid-cols-2">
         {list("coreTfs", "Timeframes (min)", "1, 5, 15, 60")}
-        <Field label="Indications" value={overlay.coreSignals.join(", ")} hint="empty = all 18" onCommit={(v) => patch("coreSignals", words(v))} />
+        <Field label="Indications" value={overlay.coreSignals.join(", ")} hint="empty = the 18 standard; also rsi-mom-14-25, rsi-mom-21-20, rsi-mid-60-40, dir-vwap-60, move-swing-8, ema-stoch, z-50-2.5, ichi-tk-9, ichi-cloud-9, hma-55, connors" onCommit={(v) => patch("coreSignals", words(v))} />
         {list("coreSteps", "Target steps", "take profit = cost + step × cost")}
         {list("coreSlRatios", "Stop ratios", "stop = target × ratio")}
         {list("coreTrails", "Trail arms", "0 = off; share of the net target above cost")}
