@@ -166,5 +166,6 @@
     "feed.tfCombined": true,
     "risk.slTpRatios": true,
     "exec.controls": true
-  }
+  },
+  "coreEnabled": false
 }

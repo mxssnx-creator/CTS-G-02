@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Checks for strategy_core / core_live: kernel exit rules, no look-ahead, live = simulation, Block."""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+
+import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server", "pulse"))
+import strategy_core as core  # noqa: E402
+from core_live import CoreConfig, CoreEngine  # noqa: E402
+
+FAILS = []
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    print("OK " if ok else "FAIL", name, detail)
+    if not ok:
+        FAILS.append(name)
+
+
+def arr(rows):
+    return tuple(np.ascontiguousarray([r[k] for r in rows], dtype=np.float64) for k in range(4))
+
+
+def walk(n=6000, seed=7):
+    rng = np.random.default_rng(seed)
+    c = 100.0 * np.exp(np.cumsum(rng.normal(0, 0.0015, n)))
+    o = np.concatenate([[100.0], c[:-1]])
+    h = np.maximum(o, c) * (1 + np.abs(rng.normal(0, 0.0007, n)))
+    low = np.minimum(o, c) * (1 - np.abs(rng.normal(0, 0.0007, n)))
+    t = 1_700_000_040 // 60 * 60 + np.arange(n) * 60.0
+    return np.column_stack([t, o, h, low, c, rng.uniform(1, 10, n)])
+
+
+def one(rows, d=1, step=1, ratio=2.0, trail=0.0, cost=0.001):
+    o, h, low, c = arr(rows)
+    ex = core.Exit(step, ratio, trail, hold=100)
+    return core.run_exit(o, h, low, c, np.array([0], np.int32), np.array([d], np.int8), ex, cost, 0.0)
+
+
+# kernel: entry at the next open, TP = cost + step x cost, stop first inside a bar
+flat = (100.0, 100.0, 100.0, 100.0)
+_e, x, r, why = one([flat, flat, (100, 100.25, 99.9, 100.1)])
+check("tp-step1", why[0] == 2 and x[0] == 2 and abs(r[0] - 0.002) < 1e-9, f"{r} {why}")
+_e, x, r, why = one([flat, flat, (100, 100.5, 99.0, 100.1)])
+check("stop-wins-same-bar", why[0] == 1 and r[0] < 0, f"{r} {why}")
+_e, x, r, why = one([flat, flat, (99.0, 99.0, 98.9, 98.9)])
+check("gap-fills-at-open", abs(r[0] + 0.01) < 1e-9, f"{r}")
+_e, x, r, why = one([flat, flat, (100, 100.15, 99.95, 100.1), (100.1, 100.12, 100.0, 100.05)], trail=0.5)
+check("trail-after-arm", why[0] == 3 and x[0] == 3 and abs(r[0] - (100.15 * (1 - 0.0005) / 100 - 1)) < 1e-9, f"{r} {why} {x}")
+_e, x, r, why = one([flat, flat, (100, 100.15, 99.95, 100.1)], trail=0.5)
+check("trail-not-on-own-high", x[0] == -1, f"{x} {why}")
+_e, x, r, why = one([flat, flat, (100, 100.1, 99.7, 99.8)], d=-1)
+check("short-tp", why[0] == 2 and r[0] > 0, f"{r} {why}")
+
+# no look-ahead: events on a prefix equal the events of the full series
+bars = walk()
+bad = []
+for sg in core.signal_grid():
+    full_i, full_d = core.signal_events({}, bars, sg.sig, sg.tf, sg.trend)
+    for cut in (4000, 5003):
+        pre_i, pre_d = core.signal_events({}, bars[:cut], sg.sig, sg.tf, sg.trend)
+        want = full_i < cut
+        if not (np.array_equal(pre_i, full_i[want]) and np.array_equal(pre_d, full_d[want])):
+            bad.append((sg.key, cut))
+            break
+check("signals-causal", not bad, f"{len(core.signal_grid())} signals {bad[:4]}")
+
+# live = simulation: signals_now emits exactly the simulated events, minute by minute
+with tempfile.TemporaryDirectory() as td:
+    eng = CoreEngine(os.path.join(td, "s.json"), log=lambda m: None)
+    eng.load({"coreEnabled": True})
+    lane = core.Lane(core.Signal("ema-9-21", 5, False), core.Exit(2, 2.0, 0.5))
+    idx, dirs = core.signal_events({}, bars, "ema-9-21", 5, False)
+    sim = {int(i): int(d) for i, d in zip(idx, dirs) if i >= 4000}
+    live = {}
+    eng.ingest("T-USDT", bars[:4000], now=bars[3999, 0] + 60)
+    eng.lanes = [lane]
+    for i in range(4000, 4400):
+        now = bars[i, 0] + 61
+        eng.ingest("T-USDT", bars[i:i + 1], now=now)
+        eng.lanes = [lane]
+        for s in eng.signals_now(now):
+            live[i] = s["dir"]
+        assert not eng.signals_now(now), "a signal is returned once"
+    want = {i: d for i, d in sim.items() if i < 4400}
+    check("live-equals-sim", live == want and bool(want), f"live={len(live)} sim={len(want)}")
+    check("stale-bar-no-signal", not eng.signals_now(bars[4399, 0] + 3600))
+    eng.ingest("T-USDT", bars[4400:4401], now=bars[4400, 0] + 10)
+    check("open-bar-ignored", eng.last_t("T-USDT") == bars[4399, 0])
+    lanes = eng.requalify(now=bars[4399, 0] + 60)
+    snap = eng.snapshot()
+    check("requalify-runs", snap["totalLanes"] == len(core.signal_grid()) * len(CoreConfig().exits()) and snap["settled"] > 0,
+          f"lanes={snap['totalLanes']} settled={snap['settled']} seated={len(lanes)}")
+
+# windows: every window must pass; a lane comes back as soon as its windows pass again
+b = core.Buckets(1, 48)
+gate = core.Gate(windows=(12, 48), min_n=(4, 8), min_pf=(1.2, 1.2), min_t=0.0)
+b.add(0, np.arange(0, 36).astype(np.int64), np.full(36, -0.002))
+check("gate-rejects-loser", len(core.qualify(b, 36, gate)[0]) == 0)
+b.add(0, np.repeat(np.arange(36, 48), 8).astype(np.int64), np.full(96, 0.004))
+check("gate-reopens", list(core.qualify(b, 48, gate)[0]) == [0])
+
+# Block: relations are independent, stack up to the cap, and only settled results count
+cfg = core.BlockCfg(sources=("symbol", "direction"), ratio=0.5, max_mult=3.0, steps=0, min_level=2, auto_min=10 ** 9)
+rel = core.BlockRelations(cfg)
+check("block-cold", rel.volume("A", 1, "i", "e")[0] == 1.0)
+for _ in range(3):
+    rel.record("B", 1, "j", "f", 0.01)
+v, lv = rel.volume("A", 1, "i", "e")
+check("block-direction-only", set(lv) == {"direction"} and lv["direction"] == 3 and v == 2.5, f"{v} {lv}")
+for _ in range(8):
+    rel.record("A", 1, "i", "e", 0.01)
+v, lv = rel.volume("A", 1, "i", "e")
+check("block-cap", v == 3.0 and set(lv) == {"symbol", "direction"}, f"{v} {lv}")
+check("block-side-independent", rel.volume("A", -1, "i", "e")[0] == 1.0)
+rel2 = core.BlockRelations(cfg)
+rel2.restore(rel.dump())
+check("block-persist", rel2.volume("A", 1, "i", "e") == (v, lv))
+auto = core.BlockRelations(core.BlockCfg(sources=("direction",), auto_min=3, auto_pf=1.1, steps=0))
+for _ in range(4):
+    auto.record("A", 1, "i", "e", 0.01)
+for _ in range(3):
+    auto.record("A", 1, "i", "e", -0.02, {"direction": 2})
+for _ in range(8):
+    auto.record("A", 1, "i", "e", 0.01)
+check("block-auto-stops-raising", auto.volume("A", 1, "i", "e")[0] == 1.0, str(auto.volume("A", 1, "i", "e")))
+
+print(f"core-test {'FAIL ' + str(FAILS) if FAILS else 'all passed'}")
+raise SystemExit(1 if FAILS else 0)

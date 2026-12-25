@@ -114,14 +114,14 @@
   "useMaxLeverage": true,
   "setMinStep": 2,
   "setStepMax": 30,
-  "setStepAdapt": true,
+  "setStepAdapt": false,
   "trailMinStep": 3,
   "setMaxActive": 0,
   "histLookbackBars": 1920,
   "histRefreshS": 120,
   "exitRevOn": false,
   "exitMinHoldS": 45,
-  "exitIgnoreTp": true,
+  "exitIgnoreTp": false,
   "exitBestOf": true,
   "exitTimeOn": false,
   "dcaMaxSteps": 0,
@@ -150,9 +150,71 @@
   "indTypeCommon": true,
   "indTypeSignals": true,
   "setUseHistoricGate": true,
-  "setMinPf": 1.1,
+  "setMinPf": 1.2,
   "setGateWindow": 50,
   "setGateMinTrades": 30,
   "loadPartial": true,
-  "exitMinPf": 1.2
+  "exitMinPf": 1.2,
+  "coreEnabled": true,
+  "coreOnly": true,
+  "coreMaxOpen": 20,
+  "coreSlMinPct": 0.5,
+  "coreTfs": [
+    1,
+    5,
+    15,
+    60
+  ],
+  "coreSteps": [
+    1,
+    2,
+    3,
+    4,
+    6,
+    9,
+    14,
+    20
+  ],
+  "coreSlRatios": [
+    1,
+    2,
+    3
+  ],
+  "coreTrails": [
+    0,
+    0.5
+  ],
+  "coreTrendVariants": true,
+  "coreWindowsH": [
+    72,
+    168
+  ],
+  "coreWindowMinTrades": [
+    30,
+    80
+  ],
+  "coreWindowMinPf": [
+    1.2,
+    1.15
+  ],
+  "coreMinT": 2,
+  "coreTopLanes": 12,
+  "coreLanesPerSignal": 2,
+  "coreHistoryDays": 10,
+  "coreRequalifyMin": 60,
+  "coreBlockEnabled": false,
+  "coreBlockSources": [
+    "overall",
+    "symbol",
+    "direction",
+    "indication"
+  ],
+  "coreBlockCount": 8,
+  "coreBlockMinLevel": 2,
+  "coreBlockRatio": 0.5,
+  "coreBlockMaxMult": 3,
+  "coreBlockSteps": 7,
+  "coreBlockAutoN": 30,
+  "coreBlockAutoMin": 15,
+  "coreBlockAutoPf": 1.1
 }

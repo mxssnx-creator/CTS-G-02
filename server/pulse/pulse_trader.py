@@ -19,11 +19,12 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from typing import Any, Deque, Dict, List, Optional, Tuple
 from block_engine import BlockBook, calculate_block_volume_increment_ratio, calculate_block_minimum_profit_factor
 from coord_engine import Coordinator
 from bingx_fast import FastBingX, ErrorLog
+from core_live import CoreEngine
 from modules import resolve as resolve_modules
 from position_cost import last_n_cost_pf, resolve_sl_tp, POSITION_COST_PCT_DEFAULT, cost_as_frac, net_pnl_pct, net_pnl_usdt
 from indication_engine import IndicationBook, self_test as indication_self_test, TIMEFRAMES
@@ -46,6 +47,7 @@ LOG_PATH = os.path.join(DIR, f"pulse-{CONN_SHORT}.log")
 BLOCK_PATH = os.path.join(DIR, f"block-state-{CONN_SHORT}.json")
 OVERLAY_PATH = os.path.join(DIR, f"overlay-{CONN_SHORT}.json")
 OPEN_PATH = os.path.join(DIR, f"open-{CONN_SHORT}.json")
+CORE_PATH = os.path.join(DIR, f"core-state-{CONN_SHORT}.json")
 CTS_PATH = os.path.join(DIR, f"cts-settings-{CONN_SHORT}.json")
 ERR_PATH = os.path.join(DIR, f"errors-{CONN_SHORT}.jsonl")
 LEV_PATH = os.path.join(DIR, f"lev-set-{CONN_SHORT}.json")
@@ -529,6 +531,11 @@ class Position:
     liq: float = 0.0
     position_id: str = ""
     ctrl_verified: bool = False
+    core_lane: str = ""          # core lane key; set = exits are the lane's TP/SL/trail/hold only
+    core_ind: str = ""
+    core_exit: str = ""
+    core_hold_s: float = 0.0
+    core_levels: Dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -665,6 +672,11 @@ class Pulse:
         self.variants = VariantBook()
         self.sets = SetBook()
         self.exits = ExitBook()
+        self.core = CoreEngine(CORE_PATH, log=log)
+        self.core_queue: Deque[Dict[str, Any]] = deque(maxlen=400)
+        self._core_stop = False
+        self.core_tried: Dict[str, float] = {}
+        self.core_fired = self.core_filled = self.core_rejected = self.core_late = self.core_capped = 0
         self.block_last_emit = 0.0
         self.overlay_mtime = 0.0
         self.overlay: Dict[str, Any] = {}
@@ -1847,6 +1859,8 @@ class Pulse:
 
     def opt_fracs(self, pos: Optional[Position] = None) -> Tuple[float, float, float, float]:
         """(sl, tp, sl_lo, sl_hi) fractions clamped to optimal security ranges."""
+        if pos is not None and pos.core_lane and pos.sl_pct > 0 and pos.tp_pct > 0:
+            return pos.sl_pct, pos.tp_pct, pos.sl_pct, pos.sl_pct
         sl_lo = max(float(self.sl_min), float(getattr(self.exits, "opt_sl_min", 0.001) or 0.001))
         sl_hi = min(float(self.sl_max), float(getattr(self.exits, "opt_sl_max", 0.009) or 0.009))
         if sl_lo > sl_hi:
@@ -1885,17 +1899,25 @@ class Pulse:
         if pos.side == "LONG":
             sl = e * (1.0 - sl_f)
             tp = e * (1.0 + tp_f)
-            if self.exits.enabled and pos.peak > e:
+            if pos.core_lane:
+                if pos.trail:
+                    sl = max(sl, pos.trail)
+            elif self.exits.enabled and pos.peak > e:
                 sl = max(sl, self.exits.optimal_sl("LONG", e, pos.peak, sl))
         else:
             sl = e * (1.0 + sl_f)
             tp = e * (1.0 - tp_f)
-            if self.exits.enabled and pos.peak and pos.peak < e:
+            if pos.core_lane:
+                if pos.trail:
+                    sl = min(sl, pos.trail)
+            elif self.exits.enabled and pos.peak and pos.peak < e:
                 sl = min(sl, self.exits.optimal_sl("SHORT", e, pos.peak, sl))
         return self.clamp_ctrl_price(pos, "sl", sl), self.clamp_ctrl_price(pos, "tp", tp)
 
     def max_range_prices(self, pos: Position) -> Tuple[float, float]:
         """Overall security SL/TP: widest of the order range and overlay max."""
+        if pos.core_lane:
+            return self.security_prices(pos)
         sl_f, tp_f, sl_lo, sl_hi = self.opt_fracs(pos)
         sl_w = max(sl_f, sl_hi, float(getattr(pos, "sl_pct", 0) or 0), sl_lo)
         tp_w = max(tp_f, float(self.tp_max), float(getattr(pos, "tp_pct", 0) or 0), float(self.tp_min))
@@ -2531,7 +2553,7 @@ class Pulse:
                 return "set-gate"
         return None
 
-    def place(self, sym: str, direction: int, reason: str, conf: float) -> None:
+    def place(self, sym: str, direction: int, reason: str, conf: float, sig: Optional[Dict[str, Any]] = None) -> None:
         if self.entries_blocked():
             return
         if self.halted or os.path.exists(STOP_PATH) or os.path.exists(PAUSE_PATH) or os.path.exists(STOP_ALL):
@@ -2550,8 +2572,8 @@ class Pulse:
             return
         if MAX_PER_GROUP > 0 and self.group_count(self.group_of(sym)) >= MAX_PER_GROUP:
             return
-        pack = "indications" if str(reason).startswith("ind:") else "general"
-        skip = self.entry_sense(sym, direction, reason, conf, pack)
+        pack = "core" if sig else ("indications" if str(reason).startswith("ind:") else "general")
+        skip = ("slot-taken" if self.occupying(sym) else None) if sig else self.entry_sense(sym, direction, reason, conf, pack)
         if skip:
             if time.time() - self.skip_log.get("sense", 0) > 40:
                 log(f"SKIP {sym} {skip}", every=40.0, key="sense", quiet=True)
@@ -2564,6 +2586,11 @@ class Pulse:
         qty = self.size_qty(c, px)
         if qty <= 0:
             return
+        levels: Dict[str, int] = {}
+        if sig:
+            vol, levels = self.core.volume(sym, direction, sig["indication"], sig["exit"])
+            if vol > 1.0:
+                qty = self.round_qty(c, qty * vol) or qty
         notional = qty * px
         if notional > self.max_book_notional() * 1.02:
             return
@@ -2576,15 +2603,16 @@ class Pulse:
         order_side = "BUY" if direction > 0 else "SELL"
         chosen = None
         try:
-            chosen = self.sets.pick_any(pack)
-            if not chosen:
-                chosen = self.sets.pick_any("general") or self.sets.pick_any("indications")
+            if not sig:
+                chosen = self.sets.pick_any(pack)
+                if not chosen:
+                    chosen = self.sets.pick_any("general") or self.sets.pick_any("indications")
         except Exception:
             chosen = None
         set_idx = -1
         trail_st = None
         try:
-            trail_st = self.sets.pick_trail(pack)
+            trail_st = None if sig else self.sets.pick_trail(pack)
         except Exception:
             trail_st = None
         if chosen:
@@ -2705,7 +2733,7 @@ class Pulse:
             ind_kind = bits[1] if len(bits) > 1 else ""
         if not ind_kind and ind is not None:
             ind_kind = str(getattr(ind, "kind", "") or "")
-        sl_pct, tp_pct, src = resolve_sl_tp(
+        sl_pct, tp_pct, src = (sig["sl"], sig["tp"], sig["lane"]) if sig else resolve_sl_tp(
             base_sl=SL_PCT,
             base_tp=TP_PCT,
             sl_min=self.sl_min,
@@ -2726,7 +2754,7 @@ class Pulse:
             src = f"step{chosen.step}xcost"
         reason = f"{reason} {src} sltp={sl_ratio:.1f} tr={trail_key} st={getattr(chosen, 'step', 0) if chosen else 0} set={set_id or 'def'}"
         sl = avg * (1 - sl_pct) if direction > 0 else avg * (1 + sl_pct)
-        if self.exits.enabled and self.exits.ignore_tp:
+        if not sig and self.exits.enabled and self.exits.ignore_tp:
             tp_pct = max(tp_pct, sl_pct * 3.0, self.tp_max)
         tp = avg * (1 + tp_pct) if direction > 0 else avg * (1 - tp_pct)
         pos = Position(
@@ -2739,6 +2767,10 @@ class Pulse:
             set_id=set_id, set_idx=set_idx, trail_set_id=trail_set_id, trail_idx=trail_idx, pack=pack, client_id=cid, ours=True,
             overall=True, close_position=True, ind_kind=ind_kind,
         )
+        if sig:
+            pos.core_lane, pos.core_ind, pos.core_exit = sig["lane"], sig["indication"], sig["exit"]
+            pos.core_hold_s, pos.core_levels = float(sig["holdS"]), levels
+            pos.trail_arm, pos.trail_give = sig["arm"], sig["give"]
         pos.sl, pos.tp = self.security_prices(pos)
         if attached_sl:
             pos.sl_oid = pos.sec_sl_oid = attached_sl
@@ -2764,11 +2796,12 @@ class Pulse:
                 self.close_pos(pos, avg, "no-ctrl")
                 return
         self.signals.append({"t": time.time(), "symbol": sym, "side": side, "reason": pos.reason, "px": avg, "qty": filled})
-        self.block.register_parent(sym, side, filled, avg)
-        try:
-            self.dca.attach(sym, side, filled, avg)
-        except Exception:
-            pass
+        if not sig:
+            self.block.register_parent(sym, side, filled, avg)
+            try:
+                self.dca.attach(sym, side, filled, avg)
+            except Exception:
+                pass
         log(f"OPEN {sym} {side} qty={filled} px={avg} sl={pos.sl} tp={pos.tp} sl_oid={pos.sl_oid} tp_oid={pos.tp_oid}")
         self._stats_force = True
 
@@ -2840,15 +2873,22 @@ class Pulse:
             self.variants.on_close(rec)
         except Exception:
             pass
-        try:
-            self.sets.on_live_close(rec)
-            self.sets.adapt_from_live(self.strategy_closes())
-        except Exception:
-            pass
-        try:
-            self.exits.on_close(rec)
-        except Exception:
-            pass
+        if pos.core_lane:
+            try:
+                self.core.on_close(pos.symbol, 1 if pos.side == "LONG" else -1, pos.core_ind, pos.core_exit,
+                                   pnl_pct - self.core.cfg.cost, pos.core_levels)
+            except Exception as exc:
+                log(f"CORE close record failed {pos.symbol} {exc}")
+        else:
+            try:
+                self.sets.on_live_close(rec)
+                self.sets.adapt_from_live(self.strategy_closes())
+            except Exception:
+                pass
+            try:
+                self.exits.on_close(rec)
+            except Exception:
+                pass
         try:
             self.dca.on_close(asdict(rec) if hasattr(rec, "__dataclass_fields__") else {
                 "symbol": rec.symbol, "side": rec.side, "reason": rec.reason,
@@ -2863,7 +2903,7 @@ class Pulse:
         else:
             self.losses += 1
             self.consec_loss += 1
-            if self.consec_loss >= 8:
+            if self.consec_loss >= 8 and not pos.core_lane:
                 self.cooldown["__book__"] = time.time() + 120
                 self.consec_loss = 4
                 log("pause new entries 120s after cold streak")
@@ -2887,6 +2927,9 @@ class Pulse:
             if px <= 0:
                 continue
             age = now - pos.opened_at
+            if pos.core_lane:
+                self._manage_core(pos, px, age)
+                continue
             if age >= MAX_HOLD_S:
                 self.close_pos(pos, px, "max-hold-6h")
                 continue
@@ -3092,6 +3135,8 @@ class Pulse:
         self.strat_trail = bool(ov.get("stratTrailing", True))
         self.strat_general = bool(ov.get("stratGeneral", True))
         self.strat_dca = bool(ov.get("stratDca", ov.get("dcaEnabled", False)))
+        if getattr(self, "core", None) is not None:
+            self.core.load(ov)
         self.symbol_sort = coerce_symbol_sort(ov.get("symbolSort") or ov.get("symbolsSort") or "vol1h")
         self.symbols_dynamic = bool(ov.get("symbolsDynamic", True))
         try:
@@ -3420,6 +3465,8 @@ class Pulse:
         for pos in list(self.open.values()):
             if emitted >= add_budget:
                 break
+            if pos.core_lane:
+                continue
             if self.missing_controls(pos):
                 self.ensure_controls(pos)
                 if self.missing_controls(pos):
@@ -3584,6 +3631,8 @@ class Pulse:
         for pos in list(self.open.values()):
             if emitted >= add_budget:
                 break
+            if pos.core_lane:
+                continue
             if time.time() < self.dca_fail_cd.get(pos.symbol, 0):
                 continue
             if self.missing_controls(pos):
@@ -3821,9 +3870,168 @@ class Pulse:
         tagged = [c for c in out if (getattr(c, "client_id", "") and self.cid_ours(getattr(c, "client_id", ""))) or getattr(c, "set_id", "")]
         return tagged if tagged else []
 
+    def _manage_core(self, pos: Position, px: float, age: float) -> None:
+        """Exits of a core position: the lane's stop, target, trailing and maximum hold, nothing else."""
+        side = 1 if pos.side == "LONG" else -1
+        if getattr(self, "control_orders", True) and time.time() >= self.ctrl_skip.get(pos.symbol, 0):
+            if self.missing_controls(pos):
+                self.ensure_controls(pos)
+        if (px - pos.entry) * side <= -pos.entry * pos.sl_pct:
+            self.close_pos(pos, px, "sl")
+            return
+        if pos.trail and (px - pos.trail) * side <= 0:
+            self.close_pos(pos, px, "trail")
+            return
+        if (px - pos.entry) * side >= pos.entry * pos.tp_pct:
+            self.close_pos(pos, px, "tp")
+            return
+        if pos.core_hold_s and age >= pos.core_hold_s:
+            self.close_pos(pos, px, "hold")
+            return
+        if pos.trail_arm <= 0:
+            return
+        peak = self.core.peak_since(pos.symbol, pos.opened_at, side)
+        if peak <= 0 or (peak - pos.entry) * side < pos.entry * pos.trail_arm:
+            return
+        pos.peak = peak
+        trail = peak * (1.0 - side * pos.trail_give)
+        if (trail - pos.entry * (1.0 - side * pos.sl_pct)) * side <= 0:
+            return
+        if pos.trail is None or (trail - pos.trail) * side > pos.entry * 1e-6:
+            pos.trail_armed = True
+            pos.trail = trail
+            self.replace_sl(pos, trail)
+
+    def core_entries(self) -> None:
+        if self.halted or self.entries_blocked():
+            self.priority_controls()
+            return
+        now = time.time()
+        max_open = self.core.cfg.max_open
+        while self.core_queue:
+            sig = self.core_queue.popleft()
+            if now - sig["t"] > self.core.cfg.max_signal_age:
+                self.core_late += 1
+                continue
+            if len(self.open) >= max_open:
+                self.core_capped += 1
+                continue
+            sym = sig["symbol"]
+            if sym in self.open:
+                continue
+            if (self.px.get(sym) or 0) <= 0:
+                self.refresh_px_one(sym)
+            before = len(self.open)
+            self.place(sym, sig["dir"], f"core:{sig['lane']}", 0.99, sig=sig)
+            if len(self.open) > before:
+                self.core_filled += 1
+            else:
+                self.core_rejected += 1
+            self.priority_controls()
+
+    def _core_fetch(self, symbols: List[str], limit: int, end_ms: Optional[int] = None) -> int:
+        got = 0
+        for i in range(0, len(symbols), 4):
+            if time.time() < self.kline_ban or self._core_stop:
+                break
+            reqs = []
+            for sym in symbols[i:i + 4]:
+                q = {"symbol": sym, "interval": "1m", "limit": str(limit)}
+                if end_ms:
+                    q["endTime"] = str(end_ms)
+                reqs.append(("/openApi/swap/v3/quote/klines", q))
+            for _path, extra, body in self.api.gather_public(reqs, timeout=8.0):
+                self._note_kline_ban(body if isinstance(body, dict) else {})
+                rows = []
+                for r in ((body or {}).get("data") or []):
+                    try:
+                        rows.append((int(r["time"]) / 1000.0, float(r["open"]), float(r["high"]),
+                                     float(r["low"]), float(r["close"]), float(r.get("volume") or 0)))
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                if rows:
+                    got += 1
+                    self.core.ingest(extra["symbol"], rows)
+            time.sleep(0.25)
+        return got
+
+    def _core_backfill(self, symbols: List[str]) -> None:
+        """Page 1m history back to coreHistoryDays for symbols that do not have it yet."""
+        want = self.core.cfg.history_min
+        for sym in symbols:
+            if self._core_stop or time.time() < self.kline_ban:
+                return
+            end_ms = None
+            pages: List[int] = []
+            rows_all: List[Tuple[float, ...]] = []
+            for _ in range(want // 1440 + 2):
+                q = {"symbol": sym, "interval": "1m", "limit": "1440"}
+                if end_ms:
+                    q["endTime"] = str(end_ms)
+                body = self.api.public("/openApi/swap/v3/quote/klines", q)
+                self._note_kline_ban(body if isinstance(body, dict) else {})
+                data = (body or {}).get("data") or []
+                if not data:
+                    break
+                for r in data:
+                    rows_all.append((int(r["time"]) / 1000.0, float(r["open"]), float(r["high"]),
+                                     float(r["low"]), float(r["close"]), float(r.get("volume") or 0)))
+                first = min(int(r["time"]) for r in data)
+                pages.append(first)
+                if len(rows_all) >= want or (end_ms and first >= end_ms):
+                    break
+                end_ms = first - 1
+                time.sleep(0.12)
+            if rows_all:
+                self.core.ingest(sym, rows_all)
+            self.core_tried[sym] = time.time()
+
+    def _core_loop(self) -> None:
+        """Keep history current, re-evaluate every lane on schedule, queue fresh signals each minute."""
+        last_minute = 0
+        while not self._core_stop:
+            try:
+                if not self.core.cfg.enabled:
+                    time.sleep(2.0)
+                    continue
+                symbols = list(SYMBOLS)
+                need = [s for s in symbols
+                        if self.core.depth(s) < self.core.cfg.history_min - 30
+                        and time.time() - self.core_tried.get(s, 0) > 3600]
+                if need:
+                    self._core_backfill(need[:6])
+                minute = int((time.time() - 2.0) // 60)
+                if minute != last_minute:
+                    last_minute = minute
+                    have = [s for s in symbols if self.core.depth(s) > 0]
+                    behind = minute * 60 - min([self.core.last_t(s) for s in have] or [minute * 60])
+                    self._core_fetch(have, max(3, min(1440, int(behind // 60) + 2)))
+                    for sig in self.core.signals_now():
+                        self.core_queue.append(sig)
+                        self.core_fired += 1
+                    if self.core_queue:
+                        self.bump("core")
+                ready = sum(1 for s in symbols if self.core.depth(s) >= self.core.cfg.history_min - 30)
+                if self.core.due() and ready >= max(1, int(len(symbols) * 0.8)):
+                    self.core.keep(set(symbols) | set(self.open))
+                    self.core.requalify(on_step=lambda: time.sleep(0))
+                    self.core.error = ""
+                elif not need:
+                    time.sleep(0.5)
+            except Exception:
+                self.core.error = traceback.format_exc()[-300:]
+                log("CORE loop " + self.core.error)
+                time.sleep(5.0)
+
     def maybe_entries(self) -> None:
         if self.halted:
             return
+        if self.core.cfg.enabled:
+            self.core_entries()
+            if self.core.cfg.only:
+                self.maybe_block_adds()
+                self.maybe_dca_adds()
+                return
         rows = self.strategy_closes()
         consec = 0
         for c in reversed(rows):
@@ -4402,6 +4610,9 @@ class Pulse:
             "maxHoldS": MAX_HOLD_S,
             "tests": self.tests[-24:],
             "block": self.block.snapshot(),
+            "core": {**self.core.snapshot(), "fired": self.core_fired, "filled": self.core_filled,
+                     "rejected": self.core_rejected, "late": self.core_late, "capped": self.core_capped,
+                     "open": sum(1 for p in self.open.values() if p.core_lane)},
             "pulse": self.pulse_snapshot(),
             "coord": self.coord.snapshot(),
             "pfCost": pc,
@@ -5112,6 +5323,8 @@ class Pulse:
         warm.start()
         hist = threading.Thread(target=self._hist_loop, name="hist-1m", daemon=True)
         hist.start()
+        core_th = threading.Thread(target=self._core_loop, name="core-lanes", daemon=True)
+        core_th.start()
         ctrl = threading.Thread(target=self._ctrl_watch_loop, name="ctrl-watch", daemon=True)
         ctrl.start()
         self.cycle_busy = False
