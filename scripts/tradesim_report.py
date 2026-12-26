@@ -322,7 +322,7 @@ def main() -> None:
     print(sys.argv[2])
     if d.get("byFull"):
         full = np.array(d["byFull"])
-        path = sys.argv[2].rsplit(".", 1)[0] + "-all.csv"
+        path = sys.argv[2].rsplit(".", 1)[0] + "-grid.csv"
         with open(path, "w") as f:
             f.write("step_and_side,stop_config,stage_rule,filter,trades,pf,win_rate,net_pct\n")
             for (u, v, r, k) in np.ndindex(full.shape[:4]):
