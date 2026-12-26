@@ -156,16 +156,49 @@ STAGGER_S = 0.12
 DD_HALT = 0.18
 EQ_MIN = 0.20
 RECV = 5000
-TAG = os.environ.get("PULSE_TAG", "").strip() or "G" + (
-    CONN_SHORT.split("-")[-1]
-    if CONN_SHORT.split("-")[-1].startswith("x")
-    else "x01"
-)
+
+
+def order_tag() -> str:
+    """Exchange tracking tag of THIS system, the prefix of every order id: env PULSE_TAG, else the overlay's
+    "orderTag" (read at start only), else from the connection name. It must be unique per engine on an
+    account: an engine treats every order carrying its tag as its own."""
+    tag = os.environ.get("PULSE_TAG", "").strip()
+    if not tag:
+        try:
+            with open(OVERLAY_PATH) as f:
+                tag = str(json.load(f).get("orderTag") or "").strip()
+        except (OSError, ValueError, AttributeError):
+            tag = ""
+    if re.fullmatch(r"[A-Za-z0-9]{3,8}", tag):
+        return tag
+    tail = CONN_SHORT.split("-")[-1]
+    return "G" + (tail if tail.startswith("x") else "x01")
+
+
+TAG = order_tag()
 # overlay "sharedAccount": another engine or a person trades the same account. Orders are then
 # sized to OUR quantity (never "close the whole side") and symbols they hold are not entered.
 SHARED_ACCOUNT = False
 SL_TYPES = {"STOP_MARKET", "STOP", "TRIGGER_MARKET"}
 TP_TYPES = {"TAKE_PROFIT_MARKET", "TAKE_PROFIT", "TP_MARKET"}
+
+
+_NONCE_LOCK = threading.Lock()
+_nonce_ms = 0
+
+
+def unique_nonce() -> str:
+    """Order-id tail that cannot repeat: a strictly increasing millisecond in base 36 (also across
+    restarts), then 3 random characters against a second process with the same tag."""
+    global _nonce_ms
+    with _NONCE_LOCK:
+        _nonce_ms = max(int(time.time() * 1000), _nonce_ms + 1)
+        n = _nonce_ms
+    digits, out = string.digits + string.ascii_lowercase, ""
+    while n:
+        n, r = divmod(n, 36)
+        out = digits[r] + out
+    return out + "".join(random.choices(digits, k=3))
 
 
 def real_oid(v: Any) -> str:
@@ -292,8 +325,9 @@ CorePositions._extract_oid = staticmethod(extract_oid)
 
 
 def tpsl_attach_json(sl_px: str, tp_px: str) -> Dict[str, str]:
-    sl = {"type": "STOP_MARKET", "stopPrice": str(sl_px), "price": str(sl_px), "workingType": "MARK_PRICE"}
-    tp = {"type": "TAKE_PROFIT_MARKET", "stopPrice": str(tp_px), "price": str(tp_px), "workingType": "MARK_PRICE"}
+    # numbers, not strings: BingX rejects the whole entry otherwise
+    sl = {"type": "STOP_MARKET", "stopPrice": float(sl_px), "price": float(sl_px), "workingType": "MARK_PRICE"}
+    tp = {"type": "TAKE_PROFIT_MARKET", "stopPrice": float(tp_px), "price": float(tp_px), "workingType": "MARK_PRICE"}
     return {
         "stopLoss": json.dumps(sl, separators=(",", ":")),
         "takeProfit": json.dumps(tp, separators=(",", ":")),
@@ -1119,7 +1153,7 @@ class Pulse(CorePositions):
             except Exception:
                 idx = -1
         ix = f"{max(0, idx):03d}"
-        nonce = "".join(random.choices(string.ascii_lowercase + string.digits, k=5))
+        nonce = unique_nonce()
         return f"{TAG}{kind}{p}{sl}{tr}{st}{ix}{nonce}"[:32]
 
     def cid_ours(self, cid: str) -> bool:
@@ -2494,9 +2528,11 @@ class Pulse(CorePositions):
             body["cancelOrderId"] = old_oid
             r = self.api.cancel_replace(body)
             self.did_io = True
-            if self.ok(r):
-                oid = extract_oid(r) or old_oid
-                pos.sl_oid = pos.sec_sl_oid = real_oid(oid)
+            data = r.get("data") if isinstance(r.get("data"), dict) else {}
+            # the new order's id; "data" also carries the cancelled one, which must never be kept
+            oid = real_oid((data.get("newOrderResponse") or {}).get("orderId"))
+            if self.ok(r) and oid:
+                pos.sl_oid = pos.sec_sl_oid = oid
                 pos.sl = pos.sec_sl = new_sl
                 replaced = True
         if not replaced:
@@ -2553,22 +2589,17 @@ class Pulse(CorePositions):
         self.last_error = f"close {pos.symbol} {r.get('msg')}"[:240]
         return False, self.px.get(pos.symbol) or pos.entry
 
+    def legacy_slot(self, sym: str, side: str) -> Optional[str]:
+        """Book key for a new regular position, or None when this side of the symbol is already held.
+        Long and short are separate positions (hedge mode): neither one blocks the other."""
+        if any(p.symbol == sym and p.side == side for p in list(self.open.values())):
+            return None
+        return sym if sym not in self.open else f"{sym}~{side}"
+
     def occupying(self, sym: str, side: str = "", pack: str = "", set_id: str = "") -> bool:
-        """Max 1 position per symbol, and per (symbol, direction, pack, Set)."""
-        pos = self.open.get(sym)
-        if pos:
-            return True
+        """Max 1 position per (symbol, direction)."""
         side_u = (side or "").upper()
-        for p in self.open.values():
-            if p.symbol != sym:
-                continue
-            if side_u and p.side == side_u:
-                return True
-            if pack and p.pack == pack:
-                return True
-            if set_id and p.set_id == set_id and (not side_u or p.side == side_u):
-                return True
-        return False
+        return any(p.symbol == sym and (not side_u or p.side == side_u) for p in list(self.open.values()))
 
     def entry_sense(self, sym: str, direction: int, reason: str, conf: float, pack: str) -> Optional[str]:
         """Skip entries that do not make sense (weak, duplicate slot, dead Set)."""
@@ -2622,9 +2653,9 @@ class Pulse(CorePositions):
             return
         if not sig and time.time() - self.last_entry_ts < STAGGER_S and MAX_OPEN > 0:
             return
-        if (not sig and MAX_OPEN > 0 and len(self.open) >= MAX_OPEN) or (not sig and self.holds(sym)):
+        if not sig and MAX_OPEN > 0 and len(self.open) >= MAX_OPEN:
             return
-        slot = self.core_slot(sig) if sig else sym
+        slot = self.core_slot(sig) if sig else self.legacy_slot(sym, "LONG" if direction > 0 else "SHORT")
         if not slot:
             return
         if time.time() < self.cooldown.get(sym, 0):
@@ -4190,7 +4221,7 @@ class Pulse(CorePositions):
         best: Dict[str, Tuple[float, str, int, str]] = {}
         if self.strat_ind and bool(self.indications.settings.get("enabled")):
             for s in SYMBOLS:
-                if s in self.open:
+                if self.occupying(s, "LONG") and self.occupying(s, "SHORT"):
                     continue
                 picked = None
                 try:
@@ -4209,17 +4240,17 @@ class Pulse(CorePositions):
                 pick, conf, agree_n = picked
                 d = 1 if pick.direction == "long" else -1
                 why = f"ind:{pick.kind}:{pick.mode}:{pick.agreement:.2f}:a{agree_n}:{','.join(pick.sources[:3])}"
-                best[s] = (float(conf), s, d, why)
+                best[(s, d)] = (float(conf), s, d, why)
         if self.strat_general:
             for s in SYMBOLS:
-                if s in self.open:
+                if self.occupying(s, "LONG") and self.occupying(s, "SHORT"):
                     continue
                 d, why, conf = self.score(s)
                 if d == 0:
                     continue
-                cur = best.get(s)
+                cur = best.get((s, d))
                 if not cur or conf > cur[0]:
-                    best[s] = (conf, s, d, f"gen:{why}")
+                    best[(s, d)] = (conf, s, d, f"gen:{why}")
         ranked = sorted(best.values(), reverse=True)
         intern = {}
         intern_any = False
@@ -4337,6 +4368,7 @@ class Pulse(CorePositions):
             log("ADOPT skip empty rest", every=20.0, key="adopt-empty")
             return
         live = set()
+        live_sides = set()
         foreign = set()
         for p in rows:
             try:
@@ -4353,6 +4385,7 @@ class Pulse(CorePositions):
             qty = abs(amt)
             ours = next((pos for pos in self.open.values() if pos.symbol == sym and pos.side == side), None)
             live.add(sym)
+            live_sides.add((sym, side))
             live_lev = 0
             try:
                 live_lev = int(float(p.get("leverage") or 0))
@@ -4420,7 +4453,8 @@ class Pulse(CorePositions):
             cid = (self.order_cid(tagged[0]) if tagged else "") or self.cid("o")
             set_id = str(track.get("set_id") or "")
             pack = str(track.get("pack") or ("indications" if set_id.startswith("ind") else "general"))
-            self.open[sym] = Position(
+            slot = self.legacy_slot(sym, side) or sym
+            self.open[slot] = Position(
                 symbol=sym, side=side, qty=qty, entry=px, opened_at=time.time(),
                 sl=sl, tp=tp, peak=px, notional=qty * px, reason=f"recover {src} set={set_id or 'def'}", conf=0.35,
                 sl_ratio=sl_ratio, trail_key=trail_key,
@@ -4430,7 +4464,8 @@ class Pulse(CorePositions):
                 set_id=set_id, pack=pack, set_idx=int(track["idx"]) if track.get("idx") is not None else -1,
                 liq=liq, position_id=pid,
             )
-            rec_pos = self.open[sym]
+            rec_pos = self.open[slot]
+            rec_pos.key = slot
             rec_pos.sl, rec_pos.tp = self.security_prices(rec_pos)
             log(f"RECOVER {sym} {side} qty={qty} cid={cid}", every=20.0, key=f"rec:{sym}")
             if getattr(self, "control_orders", True):
@@ -4440,7 +4475,7 @@ class Pulse(CorePositions):
                     self.ensure_controls(rec_pos)
         for sym in list(self.open):
             pos = self.open.get(sym)
-            if not pos or pos.core_lane or pos.symbol in live:
+            if not pos or pos.core_lane or (pos.symbol, pos.side) in live_sides:
                 continue
             age = time.time() - float(pos.opened_at or 0)
             if age < 180.0:
@@ -5235,7 +5270,7 @@ class Pulse(CorePositions):
         if not self.sets.enabled:
             return
         self.sets.progress.phase = "fetch"
-        limit = str(self.sets.lookback)
+        limit = str(min(self.sets.lookback, 1440))          # BingX rejects a larger klines limit outright
         reqs = [("/openApi/swap/v2/quote/klines", {"symbol": s, "interval": "1m", "limit": limit}) for s in SYMBOLS]
         stored = 0
         chunk = 4

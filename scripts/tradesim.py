@@ -35,7 +35,10 @@ RANGE_OF_UNIT = [r for r in STEPS for _ in STEPS[r]] + [r for r in TRAILS for _ 
 # found that only long windows with a high floor pick winners; short windows are kept for comparison.
 REAL_N = (10,)
 RULES = [("base", None, None)] + [("main", n, f) for n, floors in
-         (((10, 50), (1.0, 3.0)), ((50, 200), (1.0, 3.0)), ((100,), (1.0, 5.0, 8.0))) for f in floors] + [
+         (((10, 50), (1.0, 3.0)), ((50, 200), (1.0, 3.0)), ((100,), (1.0, 5.0, 8.0)),
+          # single windows: the short ones react fast, the long one is the most stable
+          ((5,), (1.0, 1.5)), ((10,), (1.0, 1.5)), ((25,), (1.0, 1.5)), ((50,), (1.0, 1.5)), ((200,), (1.0, 1.5)))
+         for f in floors] + [
          ("real", (10, 50), 1.0), ("real", (10, 50), 3.0), ("real", (50, 200), 3.0), ("real", (100,), 5.0)]
 GATES = (("main", (50, 200), 3.0), ("main", (100,), 5.0), ("main", (100,), 8.0))   # also traded as fixed modes
 # per set (one exit) on one symbol and side, from its own settled results
@@ -68,8 +71,9 @@ _data: list = []
 
 
 def disabled() -> dict:
-    """server/pulse/disabled_configs.json; PULSE_ALL_SIGNALS=1 simulates everything anyway."""
-    if os.environ.get("PULSE_ALL_SIGNALS"):
+    """server/pulse/disabled_configs.json. PULSE_ALL_SIGNALS=1 simulates everything anyway; PULSE_ALL_STEPS=1
+    simulates every step and DCA but keeps the removed indications out."""
+    if os.environ.get("PULSE_ALL_SIGNALS") or os.environ.get("PULSE_ALL_STEPS"):
         return {}
     try:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server", "pulse", "disabled_configs.json")) as f:
@@ -285,6 +289,7 @@ def job(args: tuple):
     per_signal: dict = {}
     mine = np.zeros(e_shape, np.float32)
     r_settled, r_traded = np.zeros((6, nbin, 6)), np.zeros((6, nh, 6))
+    by_sym = np.zeros((len(_data), 2, 2, 4))      # [symbol, all | Main passed, half, (n, gain, loss, wins)]
     for rng, sig in groups:
         mine[:] = 0
         for tf in TFS[rng]:
@@ -310,13 +315,19 @@ def job(args: tuple):
                 sim = (tin >= p["sim_start"]) & (tin < p["end"])
                 h = ((np.where(sim, tin, p["sim_start"]) - p["sim_start"]) // 3600).astype(np.int64)
                 count(mine, np.where(sim, uh * nh + h, -1), rbits, fbits, mark, mult)
+                passed = (rbits >> np.uint64(MAIN_STAGE)) & np.uint64(1) == 1
+                for gate, keep in enumerate((sim, sim & passed)):
+                    key = (sym.astype(np.int64) * 2 + (h >= nh // 2))[keep]
+                    v = mark[keep]
+                    for col, x in enumerate((np.ones(len(v)), np.maximum(v, 0), np.maximum(-v, 0), v > 0)):
+                        by_sym[:, gate, :, col] += np.bincount(key, weights=x, minlength=len(_data) * 2).reshape(-1, 2)
         traded += mine
         name = f"{sig if rng == 'engine' else sig.rsplit(':', 1)[0]} ({rng})"
         # [all trades | only what passed the Main stage (last 10 and 50)][side][n, gain, loss, wins]
         total = mine.sum(axis=2, dtype=np.float64)
         per_signal[name] = [[total[side::2, :, rule, 0, :4].sum(axis=(0, 1)).tolist() for side in (0, 1)]
                             for rule in (0, MAIN_STAGE)]
-    return settled, traded, per_signal, len(groups), r_settled, r_traded
+    return settled, traded, per_signal, len(groups), r_settled, r_traded, by_sym
 
 
 def pf_arr(gp: np.ndarray, gl: np.ndarray) -> np.ndarray:
@@ -441,11 +452,13 @@ def main() -> None:
     s_shape, e_shape = shapes(p)
     settled, traded, per_signal = np.zeros(s_shape, np.float32), np.zeros(e_shape, np.float32), {}
     r_settled, r_traded = np.zeros((6, s_shape[2], 6)), np.zeros((6, e_shape[2], 6))
+    by_sym = np.zeros((len(syms), 2, 2, 4))
     started = time.time()
     core.kernel()
     done = 0
     with Pool(a.jobs, _init, (a.data, syms, first, p["end"], a.engine_events)) as pool:
-        for sv, ev, sig, n, rs, rt in pool.imap_unordered(job, chunks):
+        for sv, ev, sig, n, rs, rt, bs in pool.imap_unordered(job, chunks):
+            by_sym += bs
             settled += sv
             traded += ev
             r_settled += rs
@@ -482,6 +495,12 @@ def main() -> None:
     by_variant = {name: traded[:, h, :, 0, 0][..., [0, 1, 2, 3]].sum(axis=1).tolist() for h, name in enumerate(HOLDS)}
     # every stage rule and every last-N filter on its own: [unit, rule, filter, (n, gain, loss, wins)], all variants
     by_stage = traded[..., [0, 1, 2, 3]].sum(axis=(1, 2), dtype=np.float64)
+    # every lane of the chosen selection on its own, and every stage rule x filter x variant of every step
+    by_lane = [pick(traded, choice[:, :, i:i + 1], seen[:, :, i:i + 1], True).sum(axis=1).tolist()
+               for i in range(choice.shape[2])]
+    by_lane_block = [pick(traded, choice[:, :, i:i + 1], seen[:, :, i:i + 1], True, block[:, :, i:i + 1]).sum(axis=1).tolist()
+                     for i in range(choice.shape[2])]
+    by_full = traded[..., [0, 1, 2, 3]].sum(axis=2, dtype=np.float64)     # [unit, variant, rule, filter, 4]
     res_modes = {}
     if research:
         gate = research_gate(r_settled, p, variant[0], variant[1])
@@ -515,7 +534,8 @@ def main() -> None:
                    "slMinPct": a.sl_min, "modes": list(specs), "units": UNITS, "rangeOfUnit": RANGE_OF_UNIT,
                    "rules": RULES, "filters": FILTERS, "holds": HOLDS, "combos": combos, "choice": chosen.tolist(),
                    "byBlock": np.array(by_block).tolist(), "byHour": np.array(by_hour).tolist(), "signals": signals_out,
-                   "research": res_modes, "variant": list(variant), "byVariant": by_variant, "byStage": by_stage.tolist(),
+                   "research": res_modes, "variant": list(variant), "byVariant": by_variant, "byStage": by_stage.tolist(), "byLane": by_lane, "byLaneBlock": by_lane_block, "byFull": np.round(by_full, 5).tolist(),
+                   "symbolNames": list(syms), "bySymbol": by_sym.tolist(),
                    "variants": variants, "runtimeS": round(time.time() - started)}, f)
     print(f"done in {time.time() - started:.0f}s, variant {variant}")
     for name, h in list(zip(specs, by_hour)) + [(k, np.array(v).sum(axis=0)) for k, v in res_modes.items()]:

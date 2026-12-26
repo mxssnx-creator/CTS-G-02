@@ -324,7 +324,10 @@ class FastBingX:
     def _sign(self, params: Dict[str, Any]) -> str:
         items = sorted((k, params[k]) for k in params)
         qs = urllib.parse.urlencode(items, quote_via=urllib.parse.quote)
-        sig = hmac.new(self.secret.encode(), qs.encode(), hashlib.sha256).hexdigest()
+        # BingX verifies the signature over the raw values; they are only URL-encoded in the request. Signing
+        # the encoded string fails for any JSON value (attached stop/target, batch orders).
+        raw = "&".join(f"{k}={v}" for k, v in items)
+        sig = hmac.new(self.secret.encode(), raw.encode(), hashlib.sha256).hexdigest()
         return qs + "&signature=" + sig
 
     def _take(self, lane: str, path: str = "") -> bool:
@@ -431,11 +434,16 @@ class FastBingX:
     def batch_place(self, orders: List[Dict[str, Any]]) -> Dict[str, Any]:
         if not orders:
             return {"code": 0, "data": {"orders": []}}
-        chunk = orders[:5]
+        chunk = [dict(o) for o in orders[:5]]
+        for o in chunk:                                    # the batch endpoint wants numbers, not strings
+            for k in ("quantity", "price", "stopPrice"):
+                if isinstance(o.get(k), str):
+                    o[k] = float(o[k])
         return self.post("/openApi/swap/v2/trade/batchOrders", {"batchOrders": dumps(chunk)})
 
     def cancel_replace(self, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        return self.post("/openApi/swap/v2/trade/order/cancelReplace", extra or {})
+        return self.post("/openApi/swap/v1/trade/cancelReplace",
+                         {"cancelReplaceMode": "STOP_ON_FAILURE", **(extra or {})})
 
     def gather_public(self, reqs: List[Tuple[str, Dict[str, Any]]], timeout: float = 4.2) -> List[Tuple[str, Dict[str, Any], Dict[str, Any]]]:
         self.stats["rest"] += len(reqs)
