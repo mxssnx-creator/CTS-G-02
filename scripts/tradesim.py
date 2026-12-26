@@ -35,7 +35,10 @@ RANGE_OF_UNIT = [r for r in STEPS for _ in STEPS[r]] + [r for r in TRAILS for _ 
 # found that only long windows with a high floor pick winners; short windows are kept for comparison.
 REAL_N = (10,)
 RULES = [("base", None, None)] + [("main", n, f) for n, floors in
-         (((10, 50), (1.0, 3.0)), ((50, 200), (1.0, 3.0)), ((100,), (1.0, 5.0, 8.0))) for f in floors] + [
+         (((10, 50), (1.0, 3.0)), ((50, 200), (1.0, 3.0)), ((100,), (1.0, 5.0, 8.0)),
+          # single windows: the short ones react fast, the long one is the most stable
+          ((5,), (1.0, 1.5)), ((10,), (1.0, 1.5)), ((25,), (1.0, 1.5)), ((50,), (1.0, 1.5)), ((200,), (1.0, 1.5)))
+         for f in floors] + [
          ("real", (10, 50), 1.0), ("real", (10, 50), 3.0), ("real", (50, 200), 3.0), ("real", (100,), 5.0)]
 GATES = (("main", (50, 200), 3.0), ("main", (100,), 5.0), ("main", (100,), 8.0))   # also traded as fixed modes
 # per set (one exit) on one symbol and side, from its own settled results
@@ -68,8 +71,9 @@ _data: list = []
 
 
 def disabled() -> dict:
-    """server/pulse/disabled_configs.json; PULSE_ALL_SIGNALS=1 simulates everything anyway."""
-    if os.environ.get("PULSE_ALL_SIGNALS"):
+    """server/pulse/disabled_configs.json. PULSE_ALL_SIGNALS=1 simulates everything anyway; PULSE_ALL_STEPS=1
+    simulates every step and DCA but keeps the removed indications out."""
+    if os.environ.get("PULSE_ALL_SIGNALS") or os.environ.get("PULSE_ALL_STEPS"):
         return {}
     try:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server", "pulse", "disabled_configs.json")) as f:
@@ -491,6 +495,12 @@ def main() -> None:
     by_variant = {name: traded[:, h, :, 0, 0][..., [0, 1, 2, 3]].sum(axis=1).tolist() for h, name in enumerate(HOLDS)}
     # every stage rule and every last-N filter on its own: [unit, rule, filter, (n, gain, loss, wins)], all variants
     by_stage = traded[..., [0, 1, 2, 3]].sum(axis=(1, 2), dtype=np.float64)
+    # every lane of the chosen selection on its own, and every stage rule x filter x variant of every step
+    by_lane = [pick(traded, choice[:, :, i:i + 1], seen[:, :, i:i + 1], True).sum(axis=1).tolist()
+               for i in range(choice.shape[2])]
+    by_lane_block = [pick(traded, choice[:, :, i:i + 1], seen[:, :, i:i + 1], True, block[:, :, i:i + 1]).sum(axis=1).tolist()
+                     for i in range(choice.shape[2])]
+    by_full = traded[..., [0, 1, 2, 3]].sum(axis=2, dtype=np.float64)     # [unit, variant, rule, filter, 4]
     res_modes = {}
     if research:
         gate = research_gate(r_settled, p, variant[0], variant[1])
@@ -524,7 +534,8 @@ def main() -> None:
                    "slMinPct": a.sl_min, "modes": list(specs), "units": UNITS, "rangeOfUnit": RANGE_OF_UNIT,
                    "rules": RULES, "filters": FILTERS, "holds": HOLDS, "combos": combos, "choice": chosen.tolist(),
                    "byBlock": np.array(by_block).tolist(), "byHour": np.array(by_hour).tolist(), "signals": signals_out,
-                   "research": res_modes, "variant": list(variant), "byVariant": by_variant, "byStage": by_stage.tolist(), "symbolNames": list(syms), "bySymbol": by_sym.tolist(),
+                   "research": res_modes, "variant": list(variant), "byVariant": by_variant, "byStage": by_stage.tolist(), "byLane": by_lane, "byLaneBlock": by_lane_block, "byFull": np.round(by_full, 5).tolist(),
+                   "symbolNames": list(syms), "bySymbol": by_sym.tolist(),
                    "variants": variants, "runtimeS": round(time.time() - started)}, f)
     print(f"done in {time.time() - started:.0f}s, variant {variant}")
     for name, h in list(zip(specs, by_hour)) + [(k, np.array(v).sum(axis=0)) for k, v in res_modes.items()]:

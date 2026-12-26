@@ -55,6 +55,95 @@ def chart(values: list, labels: list, title: str) -> str:
     return out + f'<text x=40 y={h - 2}>{html.escape(labels[0])}</text><text x={w - 90} y={h - 2}>{html.escape(labels[-1])}</text></svg>'
 
 
+def rule_name(r) -> str:
+    return r[0] if r[0] == "base" else f"{r[0]} ≥{r[2]:g} last {'/'.join(map(str, r[1]))}"
+
+
+def pfn(a, least: int = 30) -> str:
+    """PF with the trade count; a dash below `least` trades."""
+    return f"{pf(a):.2f} ({short(a[0])})" if a[0] >= least else "–"
+
+
+def short(n: float) -> str:
+    return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else f"{int(n)}"
+
+
+def detail(d: dict, units: list, rules: list, filters: list) -> str:
+    """Every TP step, stop config, trailing, stage rule, last-N filter and lane."""
+    full = np.array(d["byFull"])                                  # [unit, variant, rule, filter, 4]
+    holds = d["holds"]
+    names = [rule_name(r) for r in rules]
+    plain = [v for v, h in enumerate(holds) if "DCA" not in h]
+    total = lambda u, v, r=0, f=0: full[u][:, r, f][v].sum(axis=0) if isinstance(v, list) else full[u, v, r, f]
+    steps = [u for u, n in enumerate(units) if n.startswith("TP ")]
+    trails = [u for u, n in enumerate(units) if n.startswith("Trail ")]
+    out = ["<h2>Stop-loss configs</h2><p>Every signal, no stage and no filter (stage Base). Stop = a multiple of the "
+           "target; hold = a multiple of the step's own time limit. PF after cost, trade count in brackets.</p>"]
+    for title, pick_units in (("TP steps", steps), ("Trailing steps", trails)):
+        out.append(f"<h3>{title}: stop ratio and hold time</h3>" + table(
+            ["Step and side"] + holds, [[units[u]] + [pfn(full[u, v, 0, 0]) for v in range(len(holds))] for u in pick_units]
+            + [["All"] + [pfn(full[pick_units, v, 0, 0].sum(axis=0)) for v in range(len(holds))]]))
+    out.append("<h2>Stages: every rule with its minimum PF and last-N window, per TP step and trailing</h2><p>All stop "
+               "configs except DCA, no filter. \"main ≥1 last 10/50\" admits a trade only while the set's last 10 and "
+               "last 50 closed results both have PF at least 1; \"real\" adds a second check on the last 10 of what "
+               "passed.</p>")
+    for title, pick_units in (("TP steps", steps), ("Trailing steps", trails)):
+        rows = [[names[r]] + [pfn(sum(total(u, plain, r) for u in pick_units if units[u].endswith(side)))
+                              for side in ("long", "short")]
+                + [pfn(total(u, plain, r)) for u in pick_units] for r in range(len(rules))]
+        out.append(f"<h3>{title}</h3>" + table(["Stage rule", "All long", "All short"] + [units[u] for u in pick_units], rows))
+    out.append("<h2>Last-N filters per TP step and trailing</h2><p>All stop configs except DCA, stage Base.</p>")
+    for title, pick_units in (("TP steps", steps), ("Trailing steps", trails)):
+        rows = [[filters[f]] + [pfn(total(u, plain, 0, f)) for u in pick_units] for f in range(len(filters))]
+        out.append(f"<h3>{title}</h3>" + table(["Filter"] + [units[u] for u in pick_units], rows))
+    out.append("<h2>Minimum PF per step: the best stage rule of each (hindsight, at least 200 trades)</h2>")
+    rows = []
+    for u, name in enumerate(units):
+        cells = []
+        for win in sorted({tuple(r[1]) for r in rules if r[1]}, key=lambda w: (len(w), w)):
+            ids = [r for r, x in enumerate(rules) if x[1] and tuple(x[1]) == win and x[0] == "main"
+                   and total(u, plain, r)[0] >= 200]
+            best = max(ids, key=lambda r: pf(total(u, plain, r)), default=None)
+            cells.append("–" if best is None else f"≥{rules[best][2]:g}: {pf(total(u, plain, best)):.2f}")
+        rows.append([name] + cells)
+    wins = sorted({tuple(r[1]) for r in rules if r[1]}, key=lambda w: (len(w), w))
+    out.append(table(["Step and side"] + [f"last {'/'.join(map(str, w))}" for w in wins], rows))
+    lanes = np.array(d["byLane"])                                 # [lane, unit, 4]
+    raised = np.array(d["byLaneBlock"])
+    choice = np.array(d["choice"])                                # [lane, unit, hour]
+    combos = d["combos"]
+    out.append("<h2>Lanes: each parallel lane on its own</h2><p>The selection used above, performing only. Each lane of "
+               "a step takes a different filter.</p>")
+    rows = [[f"Lane {i + 1}", *cell(x.sum(axis=0)), f"{pf(raised[i].sum(axis=0)):.2f}"] for i, x in enumerate(lanes)]
+    out.append(table(["Lane", "Trades", "PF", "Win", "Net %", "PF with Block"], rows))
+    rows = []
+    for u, name in enumerate(units):
+        for i in range(len(lanes)):
+            got = choice[i, u][choice[i, u] >= 0]
+            rule = flt = hold = "–"
+            if len(got):
+                x = combos[int(np.bincount(got).argmax())]
+                rule, flt, hold = names[x["rule"]], filters[x["filter"]], x["hold"]
+            rows.append([name, i + 1, *cell(lanes[i, u]), f"{len(got)}", rule, hold, flt])
+    out.append("<details open><summary>Every step and lane</summary>" + table(
+        ["Step and side", "Lane", "Trades", "PF", "Win", "Net %", "Hours traded", "Most chosen rule", "Stop config",
+         "Filter"], rows) + "</details>")
+    out.append("<h2>Every step, stop config, stage rule and filter</h2><p>The full grid is in the CSV file next to this "
+               "report. Below, the ten best of each step (hindsight, at least 200 trades).</p>")
+    for u, name in enumerate(units):
+        flat = full[u].reshape(-1, 4)
+        ok = np.flatnonzero(flat[:, 0] >= 200)
+        best = sorted(ok, key=lambda i: -pf(flat[i]))[:10]
+        rows = []
+        for i in best:
+            v, r, f = np.unravel_index(i, full[u].shape[:3])
+            rows.append([holds[v], names[r], filters[f], *cell(flat[i])])
+        out.append(f"<details><summary>{html.escape(name)}: {int((np.array([pf(x) for x in flat[ok]]) >= 1).sum()) if len(ok) else 0}"
+                   f" of {len(ok)} combinations at PF 1 or more</summary>"
+                   + table(["Stop config", "Stage rule", "Filter", "Trades", "PF", "Win", "Net %"], rows) + "</details>")
+    return "".join(out)
+
+
 def main() -> None:
     d = json.load(open(sys.argv[1]))
     modes, units, rules = d["modes"], d["units"], d["rules"]
@@ -93,7 +182,7 @@ def main() -> None:
     out.append(table(["Mode", "Trades", "PF", "Win", "Net %", "Hours positive", "4h blocks positive"], rows))
 
     out.append("<p><b>Gate</b> modes: no selection at all, every config variant of every set, only behind that one "
-               "last-N rule. The rules were picked by scripts/lastn_study.py on the days 15 to 5 before the last bar.</p>")
+               "last-N rule.</p>")
     out.append("<h2>Every 4 hours</h2><p>Bars show PF; blue at or above 1, red below. Scale is capped at 2.</p>")
     for m in (2, 3, *range(5, len(modes)), 0):
         blk = bb[m].sum(axis=0)
@@ -204,9 +293,12 @@ def main() -> None:
     out.append("<h3>Best stage rule and filter per step (hindsight, at least 200 trades)</h3>"
                + table(["Step and side", "Stage rule", "Filter", "Trades", "PF", "Win"], rows))
 
+    if d.get("byFull"):
+        out.append(detail(d, units, rules, filters))
+
     out.append("<h2>Recalculation: how far back, how often, how many samples, which score</h2><p>Each row is the "
                "performing-only mode with a different selection. Picking the best row now is hindsight over these days; "
-               "the main tables use the one named at the top, which was fixed on the days 10 to 5 before the last bar.</p>")
+               "the main tables use the one named at the top, which was fixed before this run.</p>")
     rows = [[f"{v['lookbackH']} h", f"{v['recalcH']} h", v["minTrades"], v["score"], v["lanes"], f"{v['trades']:,}", f"{v['pf']:.2f}",
              f"{v['pfBlock']:.2f}", f"{v['hoursUp']} / {v['hours']}"]
             for v in sorted(d["variants"], key=lambda v: -v["pf"])]
@@ -228,6 +320,17 @@ def main() -> None:
     out.append("<details><summary>Show all indications</summary>" + table(head, rows) + "</details>")
     open(sys.argv[2], "w").write("".join(out))
     print(sys.argv[2])
+    if d.get("byFull"):
+        full = np.array(d["byFull"])
+        path = sys.argv[2].rsplit(".", 1)[0] + "-all.csv"
+        with open(path, "w") as f:
+            f.write("step_and_side,stop_config,stage_rule,filter,trades,pf,win_rate,net_pct\n")
+            for (u, v, r, k) in np.ndindex(full.shape[:4]):
+                a = full[u, v, r, k]
+                if a[0] > 0:
+                    f.write(f'{units[u]},"{d["holds"][v]}",{rule_name(rules[r])},{d["filters"][k]},{int(a[0])},'
+                            f'{pf(a):.4f},{a[3] / a[0]:.4f},{(a[1] - a[2]) * 100:.2f}\n')
+        print(path)
 
 
 if __name__ == "__main__":
